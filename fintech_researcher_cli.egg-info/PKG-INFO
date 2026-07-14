@@ -1,0 +1,8 @@
+Metadata-Version: 2.4
+Name: fintech-researcher-cli
+Version: 0.1.0
+Summary: Terminal multi-agent fintech research assistant (Python port of the Go core)
+Requires-Python: >=3.11
+Requires-Dist: openai>=1.40
+Requires-Dist: tavily-python>=0.5
+Requires-Dist: python-dotenv>=1.0

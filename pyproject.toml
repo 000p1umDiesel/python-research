@@ -1,0 +1,21 @@
+[project]
+name = "fintech-researcher-cli"
+version = "0.1.0"
+description = "Terminal multi-agent fintech research assistant (Python port of the Go core)"
+requires-python = ">=3.11"
+dependencies = [
+    "openai>=1.40",
+    "tavily-python>=0.5",
+    "python-dotenv>=1.0",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["app", "cli", "core", "core.agents", "core.templates", "llm", "search", "store"]
+
+[tool.setuptools.package-data]
+"core.templates" = ["*.md", "*.tmpl"]
+"core" = ["seed_sources.json"]
