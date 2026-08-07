@@ -24,6 +24,12 @@ from . import prompts
 from .agents.base import AgentRequest
 from .cache import TTLCache
 from .config import env_bool
+from .segments import (
+    SEGMENT_SOURCES_CAP,
+    WEB_MERGE_SEGMENTS,
+    group_sources_by_segment,
+    segment_title,
+)
 from .models import (
     ErrNoResults,
     ErrNoSources,
@@ -115,31 +121,49 @@ class ResearchPipeline:
         if env_bool("SEARCH_DOMAIN_FILTER_DISABLED"):
             domains = []
 
-        # 2. query expansion
+        # 2-3. query expansion + search
         max_queries = req.strategy.max_queries if req.strategy.max_queries > 0 else 3
-        search_queries = [req.text]
-        if not env_bool("QUERY_EXPANSION_DISABLED") and not env_bool("EVAL_DISABLE_QUERY_EXPANSION"):
-            try:
-                search_queries = self._expand_query(req.text, max_queries)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("query expansion failed, using original: %s", exc)
-                search_queries = [req.text]
-        trace("expand", f"{len(search_queries)} search queries: {search_queries}")
-
-        # 3. search (+ fallback chain)
         max_results = req.strategy.max_results if req.strategy.max_results > 0 else 15
-        results = self._search_with_cache(search_queries, domains, max_results)
-        if not results and domains:
-            trace("search", "domain-restricted search empty, retrying without domain filter")
-            results = self._search_with_cache(search_queries, [], max_results)
-        if not results:
-            trace("search", "expanded search empty, retrying original question")
-            results = self._search_with_cache([req.text], [], max_results)
-        if not results:
-            results = _fallback_source_results(user_sources, max_results)
-        if not results:
-            raise ErrNoResults
-        trace("search", f"{len(results)} sources gathered")
+
+        # сегменты берутся из размеченных источников (rf/it/consulting); флаг по умолчанию on
+        seg_map = {}
+        if env_bool("SEGMENTS_ENABLED", True):
+            seg_map = group_sources_by_segment(user_sources)
+
+        if seg_map:
+            # сегментный путь: поиск по каждому сегменту (доверенные домены -> откат в веб)
+            results = self._segmented_search(req.text, seg_map, max_queries, max_results, trace)
+            if not results:
+                trace("search", "сегментный поиск пуст, повтор по исходному вопросу в открытом вебе")
+                results = self._search_with_cache([req.text], [], max_results)
+            if not results:
+                results = _fallback_source_results(user_sources, max_results)
+            if not results:
+                raise ErrNoResults
+            trace("search", f"{len(results)} sources gathered across {len(seg_map)} segments")
+        else:
+            # плоский путь (сегменты выключены или источники не размечены)
+            search_queries = [req.text]
+            if not env_bool("QUERY_EXPANSION_DISABLED") and not env_bool("EVAL_DISABLE_QUERY_EXPANSION"):
+                try:
+                    search_queries = self._expand_query(req.text, max_queries)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("query expansion failed, using original: %s", exc)
+                    search_queries = [req.text]
+            trace("expand", f"{len(search_queries)} search queries: {search_queries}")
+
+            results = self._search_with_cache(search_queries, domains, max_results)
+            if not results and domains:
+                trace("search", "domain-restricted search empty, retrying without domain filter")
+                results = self._search_with_cache(search_queries, [], max_results)
+            if not results:
+                trace("search", "expanded search empty, retrying original question")
+                results = self._search_with_cache([req.text], [], max_results)
+            if not results:
+                results = _fallback_source_results(user_sources, max_results)
+            if not results:
+                raise ErrNoResults
+            trace("search", f"{len(results)} sources gathered")
 
         # 4. answer generation
         answer = self._generate_answer(req.text, results, world_context, req.strategy, trace)
@@ -149,6 +173,12 @@ class ResearchPipeline:
             answer, results = self._review_with_critic(
                 answer, results, req.text, domains, world_context, req.strategy, trace
             )
+
+        # 5.5 блок «Разбивка по сегментам» (только в сегментном режиме)
+        if seg_map:
+            block = self._segment_report(req.text, results, seg_map, trace)
+            if block:
+                answer = f"{answer}\n\n{block}"
 
         response = QueryResponse(
             text=answer,
@@ -200,12 +230,18 @@ class ResearchPipeline:
     # Query expansion
     # --------------------------------------------------------------------- #
 
-    def _expand_query(self, user_query: str, max_queries: int) -> List[str]:
+    def _expand_query(self, user_query: str, max_queries: int,
+                      companies: Optional[List[str]] = None) -> List[str]:
         from datetime import datetime
         current_year = datetime.now().year
         system_prompt = prompts.render(
             "query_expansion_system.tmpl",
-            {"MaxQueries": max_queries, "CurrentYear": current_year},
+            {
+                "MaxQueries": max_queries,
+                "CurrentYear": current_year,
+                # список компаний сегмента вплетается в запросы (пусто в плоском режиме)
+                "Companies": ", ".join(companies) if companies else "",
+            },
         )
         user_prompt = prompts.render("query_expansion_user.tmpl", {"UserQuery": user_query})
         response = self._llm.complete_with_system(system_prompt, user_prompt)
@@ -217,6 +253,107 @@ class ResearchPipeline:
         if not queries:
             return [user_query]
         return queries[:max_queries]
+
+    # --------------------------------------------------------------------- #
+    # Segmented search + segment report block
+    # --------------------------------------------------------------------- #
+
+    def _segmented_search(self, user_query: str, seg_map: dict, max_queries: int,
+                          max_results: int, trace: Trace) -> List[SearchResult]:
+        """Поиск по каждому сегменту: доверенные домены сегмента, при пустом
+        результате — откат в открытый веб (с названиями компаний в запросах).
+
+        Каждому результату проставляется провенанс ``segment``. Возвращает единый
+        список источников (дедуп по URL, сегменты в порядке ``seg_map``; первый
+        нашедший сегмент побеждает при совпадении URL).
+        """
+        expansion_disabled = (env_bool("QUERY_EXPANSION_DISABLED")
+                              or env_bool("EVAL_DISABLE_QUERY_EXPANSION"))
+        seg_results: dict = {}
+        for seg, info in seg_map.items():
+            companies = info.get("companies", [])
+            seg_domains = info.get("domains", [])
+            if expansion_disabled:
+                queries = [user_query]
+            else:
+                try:
+                    queries = self._expand_query(user_query, max_queries, companies)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("segment %s query expansion failed: %s", seg, exc)
+                    queries = [user_query]
+            trace("expand", f"[{seg}] {len(queries)} queries: {queries}")
+
+            results: List[SearchResult] = []
+            if seg_domains:
+                results = self._search_with_cache(queries, seg_domains, max_results)
+
+            if seg in WEB_MERGE_SEGMENTS:
+                # сегмент про компании: новости живут по всему вебу — всегда домешиваем
+                # открытый веб (домены дают цифры/факты, веб — новости) и объединяем
+                web = self._search_with_cache(queries, [], max_results)
+                if web:
+                    results, _ = _merge_search_results(results, web, max_results)
+                trace("search", f"[{seg}] доверенные домены + открытый веб (новости): {len(results)}")
+            elif not results:
+                # доменный сегмент: открытый веб только когда доверенные домены пусты
+                trace("search", f"[{seg}] по доверенным доменам пусто, откат в открытый веб")
+                results = self._search_with_cache(queries, [], max_results)
+
+            results = results[:SEGMENT_SOURCES_CAP]
+            for r in results:
+                r.segment = seg
+            trace("search", f"[{seg}] {len(results)} sources")
+            seg_results[seg] = results
+
+        seen = set()
+        merged: List[SearchResult] = []
+        for seg in seg_map:
+            for r in seg_results.get(seg, []):
+                if r.url in seen:
+                    continue
+                seen.add(r.url)
+                merged.append(r)
+        return merged
+
+    def _segment_report(self, question: str, results: List[SearchResult], seg_map: dict,
+                        trace: Trace) -> str:
+        """Сгенерировать блок «Разбивка по сегментам» из размеченных источников.
+
+        Использует те же сквозные индексы [S#], что и итоговый список источников
+        (порядок ``results``), поэтому ссылки в блоке совпадают со списком.
+        """
+        by_seg: dict = {}
+        for i, r in enumerate(results):
+            if not r.segment:
+                continue
+            content = r.content
+            if len(content) > 1500:
+                content = content[:1500] + "..."
+            by_seg.setdefault(r.segment, []).append(
+                {"Index": i + 1, "Title": r.title, "URL": r.url, "Content": content}
+            )
+
+        segments = []
+        for seg in seg_map:
+            srcs = by_seg.get(seg)
+            if not srcs:
+                continue
+            segments.append({"Key": seg, "Title": segment_title(seg), "Sources": srcs})
+        if not segments:
+            return ""
+
+        try:
+            sys_prompt = prompts.text("segment_report_system.tmpl")
+            user_prompt = prompts.render(
+                "segment_report_user.tmpl",
+                {"Question": question, "Segments": segments},
+            )
+            block = self._llm.complete_with_system(sys_prompt, user_prompt)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("segment report generation failed: %s", exc)
+            return ""
+        trace("segments", f"segment block for {len(segments)} segments")
+        return block.strip()
 
     # --------------------------------------------------------------------- #
     # Search + cache
@@ -392,6 +529,7 @@ class ResearchPipeline:
                     url=r.url,
                     content=r.content,
                     trust_level=trust,
+                    segment=r.segment,
                 )
             )
         return refs

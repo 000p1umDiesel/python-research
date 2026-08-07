@@ -85,6 +85,7 @@ class Source:
     id: int = 0
     user_id: int = 0
     created_at: Optional[datetime] = None
+    segment: str = ""  # сегмент источника: rf / it / consulting (пусто = вне сегментов)
 
     def validate(self) -> None:
         if not self.url:
@@ -206,6 +207,7 @@ class SourceRef:
     url: str
     content: str
     trust_level: TrustLevel
+    segment: str = ""  # какой сегмент нашёл источник (провенанс)
 
 
 @dataclass

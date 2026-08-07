@@ -44,6 +44,7 @@ class SearchResult:
     content: str
     score: float = 0.0
     published_date: str = ""
+    segment: str = ""  # провенанс: поиск какого сегмента нашёл результат
 
 
 @dataclass

@@ -258,7 +258,10 @@ class Repl:
         if resp.sources:
             print("Источники:")
             for ref in resp.sources:
-                print(f"  {ref.marker} {ref.title} — {ref.url}  ({ref.trust_level.value})")
+                tags = ref.trust_level.value
+                if ref.segment:
+                    tags += f", {ref.segment}"
+                print(f"  {ref.marker} {ref.title} — {ref.url}  ({tags})")
         print(f"\n[LLM-запросов: {resp.usage.llm_requests}]")
 
     def _banner(self) -> None:

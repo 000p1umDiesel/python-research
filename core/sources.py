@@ -41,6 +41,7 @@ class SourceStore:
                 name=item.get("name", ""),
                 trust_level=TrustLevel(item.get("trust_level", "medium")),
                 is_user_added=item.get("is_user_added", True),
+                segment=item.get("segment", ""),
             )
             for item in data.get("sources", [])
         ]
@@ -56,6 +57,7 @@ class SourceStore:
                     "name": s.name,
                     "trust_level": s.trust_level.value,
                     "is_user_added": s.is_user_added,
+                    "segment": s.segment,
                 }
                 for s in self._sources
             ],
@@ -65,6 +67,8 @@ class SourceStore:
     # --- operations (mirror SourceService) --------------------------------- #
 
     def add(self, url: str) -> Source:
+        # segment остаётся пустым для пользовательских источников.
+        # TODO: дать выбор сегмента в команде /add (rf/it/consulting).
         source = Source(url=url, trust_level=TrustLevel.MEDIUM, is_user_added=True)
         source.validate()  # raises ErrInvalidURL
         if len(self._sources) >= MAX_SOURCES_PER_USER:
