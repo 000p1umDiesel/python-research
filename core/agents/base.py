@@ -15,7 +15,7 @@ from typing import List, Optional
 
 from search.base import SearchResult
 
-from .. import prompts
+from .. import company, prompts
 from ..config import env_bool
 from ..models import ErrEmptyQuestion, Strategy
 
@@ -205,6 +205,7 @@ def _build_user_prompt(req: AgentRequest) -> str:
         "agent_user.tmpl",
         {
             "Question": req.question,
+            "Company": company.profile_text(),
             "Context": req.context,
             "Sources": sources,
             "Mandate": req.mandate,

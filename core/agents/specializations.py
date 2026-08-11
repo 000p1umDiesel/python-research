@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional
 
-from .. import prompts
+from .. import company, prompts
 from .base import BaseAgent
 
 # AgentType values (port of agent.go AgentType constants)
@@ -90,7 +90,9 @@ def new_agent(agent_type: str, llm_client) -> Optional[BaseAgent]:
         name=spec["name"],
         expertise=spec["expertise"],
         keywords=spec["keywords"],
-        system_prompt=prompts.text(spec["prompt_file"]),
+        system_prompt=prompts.render(
+            spec["prompt_file"], {"ProductRules": company.product_rules()}
+        ),
         llm_client=llm_client,
     )
 

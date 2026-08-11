@@ -1,5 +1,7 @@
 Вопрос: {{.Question}}
-{{if .Mandate}}
+{{if .Company}}
+{{.Company}}
+{{end}}{{if .Mandate}}
 
 Мандат этого агента:
 {{.Mandate}}

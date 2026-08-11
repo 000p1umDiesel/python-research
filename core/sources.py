@@ -99,7 +99,12 @@ class SourceStore:
         raise ErrSourceNotFound
 
     def import_seed(self) -> int:
-        """Import the bundled seed sources (TrustHigh), skipping existing URLs."""
+        """Import the bundled seed sources (TrustHigh by default), skipping existing URLs.
+
+        ``segment`` и ``trust_level`` берутся из seed-файла, если они там указаны:
+        без этого размеченные сегментом источники приезжали бы без тега и выпадали
+        из сегментного поиска.
+        """
         seeds = json.loads(self._seed_path.read_text("utf-8"))
         existing = {s.url for s in self._sources}
         imported = 0
@@ -111,8 +116,9 @@ class SourceStore:
                     id=self._next_id,
                     url=seed["url"],
                     name=seed.get("name", ""),
-                    trust_level=TrustLevel.HIGH,
+                    trust_level=TrustLevel(seed.get("trust_level", TrustLevel.HIGH.value)),
                     is_user_added=False,
+                    segment=seed.get("segment", ""),
                 )
             )
             self._next_id += 1

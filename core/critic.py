@@ -13,12 +13,16 @@ from typing import List
 
 from search.base import SearchResult
 
-from . import prompts
+from . import company, prompts
 from .models import CriticConfig, CriticResult
 
 logger = logging.getLogger("core.critic")
 
-CRITIC_SYSTEM_PROMPT = prompts.text("critic_system.md")
+
+def critic_system_prompt() -> str:
+    """Системный промпт критика: продуктовые правила подмешиваются на месте, а не
+    фиксируются на импорте модуля (флаги окружения читаются в рантайме)."""
+    return prompts.render("critic_system.md", {"ProductRules": company.product_rules()})
 
 
 class CriticService:
@@ -29,7 +33,7 @@ class CriticService:
     def review(self, answer: str, sources: List[SearchResult], question: str) -> CriticResult:
         logger.info("reviewing answer: len=%d sources=%d", len(answer), len(sources))
         user_prompt = self._build_prompt(answer, sources, question)
-        response = self._llm.complete_with_system(CRITIC_SYSTEM_PROMPT, user_prompt)
+        response = self._llm.complete_with_system(critic_system_prompt(), user_prompt)
         result = self._parse_response(response)
         logger.info(
             "review completed: approved=%s issues=%d confidence=%.2f",
@@ -48,7 +52,12 @@ class CriticService:
             )
         return prompts.render(
             "critic_user.tmpl",
-            {"Question": question, "Sources": source_items, "Answer": answer},
+            {
+                "Question": question,
+                "Sources": source_items,
+                "Answer": answer,
+                "Company": company.profile_text(),
+            },
         )
 
     @staticmethod

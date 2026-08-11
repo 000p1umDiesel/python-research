@@ -232,9 +232,15 @@ class Coordinator:
         for i, r in enumerate(responses):
             buf.append(f"[Expert {i + 1}: {r.agent_name}]\n{r.content}\n\n")
 
-        from .. import prompts  # local import to avoid cycle at module load
-        sys_prompt = prompts.render("synthesizer_system.tmpl", {"Responses": "".join(buf)})
-        user_prompt = prompts.render("synthesizer_user.tmpl", {"Question": question})
+        from .. import company, prompts  # local import to avoid cycle at module load
+        sys_prompt = prompts.render(
+            "synthesizer_system.tmpl",
+            {"Responses": "".join(buf), "ProductRules": company.product_rules()},
+        )
+        user_prompt = prompts.render(
+            "synthesizer_user.tmpl",
+            {"Question": question, "Company": company.profile_text()},
+        )
         return self._llm.complete_with_system(sys_prompt, user_prompt)
 
     @staticmethod

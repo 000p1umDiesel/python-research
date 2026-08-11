@@ -20,11 +20,12 @@ from typing import Callable, List, Optional
 
 from search.base import SearchRequest, SearchResult
 
-from . import prompts
+from . import company, prompts
 from .agents.base import AgentRequest
 from .cache import TTLCache
 from .config import env_bool
 from .segments import (
+    SEGMENT_HR,
     SEGMENT_SOURCES_CAP,
     WEB_MERGE_SEGMENTS,
     group_sources_by_segment,
@@ -217,21 +218,31 @@ class ResearchPipeline:
                     trace("agents", f"used {len(coord_resp.agents_used)} agents: {coord_resp.agents_used}")
                     return coord_resp.final_answer
         trace("analyze", "single-shot analysis")
-        return self._analyze(question, results)
+        return self._analyze(question, results, world_context)
 
-    def _analyze(self, user_query: str, results: List[SearchResult]) -> str:
+    def _analyze(self, user_query: str, results: List[SearchResult],
+                 world_context: str = "") -> str:
         user_prompt = prompts.render(
             "analysis_user.tmpl",
-            {"Sources": _prompt_sources(results, 2000), "UserQuery": user_query},
+            {
+                "Sources": _prompt_sources(results, 2000),
+                "UserQuery": user_query,
+                "Company": company.profile_text(),
+                "Context": world_context,
+            },
         )
-        return self._llm.complete_with_system(prompts.text("analysis_system.md"), user_prompt)
+        system_prompt = prompts.render(
+            "analysis_system.md", {"ProductRules": company.product_rules()}
+        )
+        return self._llm.complete_with_system(system_prompt, user_prompt)
 
     # --------------------------------------------------------------------- #
     # Query expansion
     # --------------------------------------------------------------------- #
 
     def _expand_query(self, user_query: str, max_queries: int,
-                      companies: Optional[List[str]] = None) -> List[str]:
+                      companies: Optional[List[str]] = None,
+                      segment: str = "") -> List[str]:
         from datetime import datetime
         current_year = datetime.now().year
         system_prompt = prompts.render(
@@ -241,6 +252,8 @@ class ResearchPipeline:
                 "CurrentYear": current_year,
                 # список компаний сегмента вплетается в запросы (пусто в плоском режиме)
                 "Companies": ", ".join(companies) if companies else "",
+                # сегмент рынка труда ищет вилки окладов и численность, а не новости
+                "SalaryFocus": segment == SEGMENT_HR and bool(companies),
             },
         )
         user_prompt = prompts.render("query_expansion_user.tmpl", {"UserQuery": user_query})
@@ -277,7 +290,7 @@ class ResearchPipeline:
                 queries = [user_query]
             else:
                 try:
-                    queries = self._expand_query(user_query, max_queries, companies)
+                    queries = self._expand_query(user_query, max_queries, companies, seg)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("segment %s query expansion failed: %s", seg, exc)
                     queries = [user_query]
@@ -289,11 +302,13 @@ class ResearchPipeline:
 
             if seg in WEB_MERGE_SEGMENTS:
                 # сегмент про компании: новости живут по всему вебу — всегда домешиваем
-                # открытый веб (домены дают цифры/факты, веб — новости) и объединяем
+                # открытый веб (домены дают цифры/факты, веб — новости) и объединяем.
+                # для hr по той же причине: зарплатные обзоры размазаны по вебу
                 web = self._search_with_cache(queries, [], max_results)
                 if web:
                     results, _ = _merge_search_results(results, web, max_results)
-                trace("search", f"[{seg}] доверенные домены + открытый веб (новости): {len(results)}")
+                what = "зарплаты" if seg == SEGMENT_HR else "новости"
+                trace("search", f"[{seg}] доверенные домены + открытый веб ({what}): {len(results)}")
             elif not results:
                 # доменный сегмент: открытый веб только когда доверенные домены пусты
                 trace("search", f"[{seg}] по доверенным доменам пусто, откат в открытый веб")
@@ -343,10 +358,16 @@ class ResearchPipeline:
             return ""
 
         try:
+            # системный промпт блока статичен: продуктовые разделы формирует основная
+            # часть отчёта, блок сегментов даёт только фактуру и ссылки
             sys_prompt = prompts.text("segment_report_system.tmpl")
             user_prompt = prompts.render(
                 "segment_report_user.tmpl",
-                {"Question": question, "Segments": segments},
+                {
+                    "Question": question,
+                    "Segments": segments,
+                    "Company": company.profile_text(),
+                },
             )
             block = self._llm.complete_with_system(sys_prompt, user_prompt)
         except Exception as exc:  # noqa: BLE001
@@ -508,11 +529,13 @@ class ResearchPipeline:
                 "CurrentAnswer": current_answer,
                 "Sources": _prompt_sources(sources, 1500),
                 "Question": question,
+                "Company": company.profile_text(),
             },
         )
-        return self._llm.complete_with_system(
-            prompts.text("answer_improvement_system.md"), user_prompt
+        system_prompt = prompts.render(
+            "answer_improvement_system.md", {"ProductRules": company.product_rules()}
         )
+        return self._llm.complete_with_system(system_prompt, user_prompt)
 
     # --------------------------------------------------------------------- #
     # Result shaping / memory

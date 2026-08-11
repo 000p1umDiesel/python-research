@@ -15,6 +15,9 @@
 {{range .Sources}}[S{{.Index}}] {{.Title}} ({{.URL}})
 {{.Content}}
 
+{{end}}{{if .Company}}=== ПРОФИЛЬ ЗАКАЗЧИКА ===
+{{.Company}}
+
 {{end}}=== ИСХОДНЫЙ ВОПРОС ===
 {{.Question}}
 
