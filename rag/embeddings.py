@@ -33,7 +33,8 @@ class OpenAIEmbedder:
     """Эмбеддинги через OpenAI-совместимый /v1/embeddings."""
 
     def __init__(self, api_key: str, base_url: str, model: str,
-                 batch_size: int = 64, timeout: float = 120.0) -> None:
+                 batch_size: int = 64, timeout: float = 120.0,
+                 max_retries: int = 2) -> None:
         try:
             from openai import OpenAI  # ленивый импорт: mock-путь работает без SDK
         except ImportError as exc:  # pragma: no cover
@@ -44,7 +45,9 @@ class OpenAIEmbedder:
         if not api_key:
             raise EmbeddingAuthError("EMBEDDING_API_KEY пуст")
 
-        self._client = OpenAI(api_key=api_key, base_url=base_url, timeout=timeout)
+        self._client = OpenAI(
+            api_key=api_key, base_url=base_url, timeout=timeout, max_retries=max_retries
+        )
         self._model = model
         self._batch_size = max(1, batch_size)
         self.requests = 0  # счётчик обращений к API (для сводки индексации)

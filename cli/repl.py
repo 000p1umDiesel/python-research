@@ -65,6 +65,8 @@ def _build_llm(cfg: config_mod.Config):
             base_url=cfg.openai_base_url,
             model=cfg.openai_model,
             temperature=cfg.openai_temperature,
+            timeout=cfg.openai_timeout_sec,
+            max_retries=cfg.openai_max_retries,
         )
     from llm.mock import MockLLMClient
     return MockLLMClient()
@@ -131,6 +133,7 @@ class Repl:
                 search_timeout_sec=self.cfg.source_timeout_sec,
                 rag_min_hits=self.cfg.rag_min_hits,
                 rag_judge_min_confidence=self.cfg.rag_judge_min_confidence,
+                rag_max_gaps=self.cfg.rag_max_gaps,
             ),
             critic=critic,
             critic_config=CriticConfig(max_retries=2, strict_mode=False),

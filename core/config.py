@@ -53,6 +53,11 @@ class Config:
     openai_base_url: str = "https://api.openai.com/v1"
     openai_model: str = "gpt-4o-mini"
     openai_temperature: float = 0.3
+    # Таймаут одного HTTP-запроса к чат-эндпоинту и число ретраев SDK.
+    # Ретраятся 408/409/429/5xx и обрывы соединения; пауза считается самим SDK
+    # как min(0.5*2^n, 8) секунд с джиттером, поэтому 6 ретраев — это ~20 с ожидания.
+    openai_timeout_sec: float = 300.0
+    openai_max_retries: int = 2
 
     # Embeddings (RAG) — намеренно отдельный провайдер: чат и эмбеддинги часто
     # живут по разным адресам, наследование OPENAI_* давало бы чужой ключ.
@@ -61,6 +66,8 @@ class Config:
     embedding_base_url: str = "https://api.openai.com/v1"
     embedding_model: str = "text-embedding-3-small"
     embedding_batch_size: int = 64
+    embedding_timeout_sec: float = 120.0
+    embedding_max_retries: int = 2
 
     # RAG: пороги ретрива и судьи
     rag_top_k: int = 8                  # сколько чанков поднимать из векторной БД
@@ -68,6 +75,10 @@ class Config:
     rag_min_hits: int = 2               # меньше — сразу в веб, судью не зовём
     rag_judge_min_confidence: float = 0.6
     rag_max_tokens_per_chunk: int = 512
+    # сколько пробелов судьи уходит в веб (0 — без лимита, как было: max_queries стратегии).
+    # каждый пробел стоит полного сегментного поиска, поэтому лимит здесь — главный
+    # рычаг расхода Tavily-кредитов
+    rag_max_gaps: int = 2
 
     # Search
     search_provider: str = "tavily"     # "tavily" | "mock"
@@ -111,16 +122,21 @@ def load() -> Config:
         openai_api_key=_env("OPENAI_API_KEY"),
         openai_base_url=_env("OPENAI_BASE_URL", "https://api.openai.com/v1"),
         openai_model=_env("OPENAI_MODEL", "gpt-4o-mini"),
+        openai_timeout_sec=_env_float("OPENAI_TIMEOUT_SEC", 300.0),
+        openai_max_retries=_env_int("OPENAI_MAX_RETRIES", 2),
         embedding_provider=_env("EMBEDDING_PROVIDER", "openai"),
         embedding_api_key=_env("EMBEDDING_API_KEY"),
         embedding_base_url=_env("EMBEDDING_BASE_URL", "https://api.openai.com/v1"),
         embedding_model=_env("EMBEDDING_MODEL", "text-embedding-3-small"),
         embedding_batch_size=_env_int("EMBEDDING_BATCH_SIZE", 64),
+        embedding_timeout_sec=_env_float("EMBEDDING_TIMEOUT_SEC", 120.0),
+        embedding_max_retries=_env_int("EMBEDDING_MAX_RETRIES", 2),
         rag_top_k=_env_int("RAG_TOP_K", 8),
         rag_min_score=_env_float("RAG_MIN_SCORE", 0.30),
         rag_min_hits=_env_int("RAG_MIN_HITS", 2),
         rag_judge_min_confidence=_env_float("RAG_JUDGE_MIN_CONFIDENCE", 0.6),
         rag_max_tokens_per_chunk=_env_int("RAG_MAX_TOKENS_PER_CHUNK", 512),
+        rag_max_gaps=_env_int("RAG_MAX_GAPS", 2),
         search_provider=_env("SEARCH_PROVIDER", "tavily"),
         tavily_api_key=_env("TAVILY_API_KEY"),
         default_strategy=_env("DEFAULT_STRATEGY", "standard"),

@@ -1,0 +1,19 @@
+Извлеките ключевые факты и сущности из этого исследовательского ответа.
+
+Ответ:
+{{.Answer}}
+
+{{if .Sources}}Использованные источники:
+{{range .Sources}}- {{.Title}}: {{.URL}}
+{{end}}
+{{end}}Формат ответа (JSON):
+{
+  "facts": [
+    {"content": "...", "source_url": "...", "confidence": 0.9}
+  ],
+  "entities": [
+    {"name": "Klarna", "type": "company", "attributes": {"founded": "2005"}}
+  ]
+}
+
+Типы сущностей для поля "type" (не переводить): company, person, concept, product, market

@@ -25,6 +25,8 @@ def build_embedder(cfg: config_mod.Config):
                 base_url=cfg.embedding_base_url,
                 model=cfg.embedding_model,
                 batch_size=cfg.embedding_batch_size,
+                timeout=cfg.embedding_timeout_sec,
+                max_retries=cfg.embedding_max_retries,
             )
         except EmbeddingError as exc:
             logger.warning("эмбеддинги недоступны (%s), переключаюсь на mock", exc)

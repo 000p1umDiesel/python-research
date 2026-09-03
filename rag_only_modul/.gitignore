@@ -1,0 +1,7 @@
+.env
+data/
+docs/*.pdf
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/

@@ -69,6 +69,9 @@ class PipelineConfig:
     rag_min_hits: int = 2
     # ниже этой уверенности судьи идём в веб, даже если он сказал «достаточно»
     rag_judge_min_confidence: float = 0.6
+    # сколько пробелов судьи реально уходит в веб (0 — без своего лимита,
+    # тогда действует max_queries стратегии, как было раньше)
+    rag_max_gaps: int = 2
 
 
 class ResearchPipeline:
@@ -303,7 +306,16 @@ class ResearchPipeline:
         Каждый пробел идёт в тот же веб-поиск, что и обычный вопрос: сегментное
         расширение -> доверенные домены -> откат в открытый веб.
         """
-        queries = _normalize_critic_queries(gaps, max_queries)
+        # у пробелов свой лимит: каждый стоит полного сегментного поиска
+        # (сегменты x запросы x откаты), поэтому max_queries здесь умножался бы
+        # на себя. 0 — вернуться к прежнему поведению.
+        gap_limit = self._config.rag_max_gaps
+        if gap_limit <= 0:
+            gap_limit = max_queries
+        queries = _normalize_critic_queries(gaps, gap_limit)
+        if len(gaps) > len(queries):
+            trace("judge", f"пробелов {len(gaps)}, берём {len(queries)} "
+                           f"(RAG_MAX_GAPS={gap_limit})")
         if not queries:
             trace("judge", "пробелы не сформулированы — ищем по исходному вопросу")
             queries = [question]

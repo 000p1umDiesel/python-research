@@ -1,0 +1,13 @@
+{{if .Company}}{{.Company}}
+
+{{end}}{{if .Context}}Контекст прошлых исследований: {{.Context}}
+
+{{end}}Источники:
+
+{{range .Sources}}[S{{.Index}}] {{.Title}} ({{.URL}})
+Оценка релевантности: {{printf "%.2f" .Score}}
+{{.Content}}
+
+{{end}}---
+
+Вопрос пользователя: {{.UserQuery}}

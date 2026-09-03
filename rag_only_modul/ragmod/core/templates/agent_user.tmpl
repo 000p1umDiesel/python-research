@@ -1,0 +1,28 @@
+Вопрос: {{.Question}}
+{{if .Company}}
+{{.Company}}
+{{end}}{{if .Mandate}}
+
+Мандат этого агента:
+{{.Mandate}}
+{{end}}
+{{if .Context}}
+
+Контекст: {{.Context}}
+{{end}}{{if .Sources}}
+
+Источники:
+{{range .Sources}}[S{{.Index}}] {{.Title}}
+URL: {{.URL}}
+Содержание: {{.Content}}
+
+{{end}}{{end}}{{if .Structured}}
+
+Верни JSON без внешнего текста:
+{
+  "answer": "ответ только в рамках мандата с обязательными [Sx] у фактов",
+  "claims": ["ключевое проверенное утверждение [Sx]"],
+  "source_refs": ["[S1]"],
+  "confidence": 0.0
+}
+{{end}}
