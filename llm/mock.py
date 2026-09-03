@@ -40,6 +40,19 @@ class MockLLMClient:
                 }
             )
 
+        # Судья достаточности документов -> «мало, идём в веб» с одним пробелом:
+        # так офлайн-прогон проходит и ветку RAG, и ветку веб-дополнения.
+        if "судья достаточности" in s or "judge of internal document sufficiency" in s:
+            return json.dumps(
+                {
+                    "sufficient": False,
+                    "confidence": 0.4,
+                    "reason": "mock: во фрагментах нет свежих рыночных данных",
+                    "gaps": ["объем российского финтех-рынка в 2026 году"],
+                },
+                ensure_ascii=False,
+            )
+
         # Fact/entity extraction -> empty-but-valid JSON
         if "извлечен" in s and "факт" in s:
             return json.dumps({"facts": [], "entities": []})

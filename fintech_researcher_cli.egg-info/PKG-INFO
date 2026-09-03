@@ -6,3 +6,7 @@ Requires-Python: >=3.11
 Requires-Dist: openai>=1.40
 Requires-Dist: tavily-python>=0.5
 Requires-Dist: python-dotenv>=1.0
+Requires-Dist: chromadb>=0.5
+Provides-Extra: ingest
+Requires-Dist: docling>=2.0; extra == "ingest"
+Requires-Dist: tiktoken>=0.7; extra == "ingest"

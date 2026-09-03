@@ -174,5 +174,23 @@
     "name": "ANCOR",
     "trust_level": "medium",
     "segment": "hr"
+  },
+  {
+    "url": "https://github.com",
+    "name": "GitHub",
+    "trust_level": "high",
+    "segment": "oss"
+  },
+  {
+    "url": "https://gitlab.com",
+    "name": "GitLab",
+    "trust_level": "medium",
+    "segment": "oss"
+  },
+  {
+    "url": "https://huggingface.co",
+    "name": "Hugging Face",
+    "trust_level": "medium",
+    "segment": "oss"
   }
 ]

@@ -1,9 +1,13 @@
 """Research pipeline — port of internal/service/query.go (queryService.Process).
 
 The control loop:
-    memory context -> query expansion -> domain-restricted cached search (+fallbacks)
-    -> answer generation (multi-agent coordinator or single-shot analyze)
+    memory context -> RAG-ретрив по локальным документам -> ответ мультиагентами
+    -> судья достаточности -> при нехватке: query expansion + domain-restricted
+    cached search (+fallbacks) по пробелам от судьи -> пересборка ответа
     -> optional critic/reflection loop -> async-style memory write.
+
+Если локальных документов нет (корпус пуст, RAG выключен или ретрив ничего не
+нашёл), пайплайн работает как раньше: сразу веб-поиск по исходному вопросу.
 
 A ``trace`` callback lets the CLI print intermediate steps in verbose mode.
 """
@@ -24,8 +28,11 @@ from . import company, prompts
 from .agents.base import AgentRequest
 from .cache import TTLCache
 from .config import env_bool
+from .judge import JudgeResult
 from .segments import (
+    SEGMENT_DOCS,
     SEGMENT_HR,
+    SEGMENT_OSS,
     SEGMENT_SOURCES_CAP,
     WEB_MERGE_SEGMENTS,
     group_sources_by_segment,
@@ -58,6 +65,10 @@ class PipelineConfig:
     max_results_per_query: int = 5
     cache_ttl_sec: float = 3600.0
     search_timeout_sec: float = 30.0
+    # RAG: минимум попаданий, при котором вообще имеет смысл звать агентов и судью
+    rag_min_hits: int = 2
+    # ниже этой уверенности судьи идём в веб, даже если он сказал «достаточно»
+    rag_judge_min_confidence: float = 0.6
 
 
 class ResearchPipeline:
@@ -73,6 +84,8 @@ class ResearchPipeline:
         world_model=None,
         coordinator=None,
         counting_llm=None,          # for the verbose LLM-request tally
+        retriever=None,             # rag.retriever.DocRetriever
+        judge=None,                 # core.judge.JudgeService
     ) -> None:
         self._sources = sources
         self._llm = llm_client
@@ -84,6 +97,8 @@ class ResearchPipeline:
         self._world_model = world_model
         self._coordinator = coordinator
         self._counting_llm = counting_llm
+        self._retriever = retriever
+        self._judge = judge
 
     # --------------------------------------------------------------------- #
     # Entry point
@@ -109,7 +124,12 @@ class ResearchPipeline:
 
         # sources -> domains + trust map
         user_sources = self._sources.list()
-        if not user_sources:
+
+        # 2. локальные документы: ретрив по векторной БД ДО любого обращения к вебу
+        doc_results = self._retrieve_docs(req.text, trace)
+
+        # источники нужны для веба; чисто-документный режим их не требует
+        if not user_sources and not doc_results:
             raise ErrNoSources
 
         domains: List[str] = []
@@ -122,7 +142,6 @@ class ResearchPipeline:
         if env_bool("SEARCH_DOMAIN_FILTER_DISABLED"):
             domains = []
 
-        # 2-3. query expansion + search
         max_queries = req.strategy.max_queries if req.strategy.max_queries > 0 else 3
         max_results = req.strategy.max_results if req.strategy.max_results > 0 else 15
 
@@ -131,43 +150,54 @@ class ResearchPipeline:
         if env_bool("SEGMENTS_ENABLED", True):
             seg_map = group_sources_by_segment(user_sources)
 
-        if seg_map:
-            # сегментный путь: поиск по каждому сегменту (доверенные домены -> откат в веб)
-            results = self._segmented_search(req.text, seg_map, max_queries, max_results, trace)
-            if not results:
-                trace("search", "сегментный поиск пуст, повтор по исходному вопросу в открытом вебе")
-                results = self._search_with_cache([req.text], [], max_results)
-            if not results:
-                results = _fallback_source_results(user_sources, max_results)
-            if not results:
-                raise ErrNoResults
-            trace("search", f"{len(results)} sources gathered across {len(seg_map)} segments")
+        if doc_results:
+            # 3. ответ по документам — те же мультиагенты, что и по вебу
+            results = doc_results
+            answer = self._generate_answer(req.text, results, world_context, req.strategy, trace)
+
+            # 3.5 судья: хватает ли внутренних документов
+            verdict = self._judge_docs(req.text, answer, doc_results, trace)
+            min_conf = self._config.rag_judge_min_confidence
+            go_web = verdict is not None and verdict.needs_web(min_conf)
+
+            # 3.6 дополнение из интернета по пробелам, названным судьёй
+            if go_web and env_bool("RAG_WEB_FALLBACK_DISABLED"):
+                trace("rag", "веб-дополнение отключено (RAG_WEB_FALLBACK_DISABLED=1)")
+            elif go_web and not user_sources:
+                trace("rag", "веб-дополнение пропущено: нет доверенных источников")
+            elif go_web:
+                web_results = self._web_supplement(
+                    verdict.gaps, req.text, seg_map, domains,
+                    max_queries, max_results, trace,
+                )
+                if web_results:
+                    results = doc_results + web_results
+                    answer = self._generate_answer(
+                        req.text, results, world_context, req.strategy, trace
+                    )
+                    trace("rag", f"итог: {len(doc_results)} локальных + "
+                                 f"{len(web_results)} веб-источников")
+                else:
+                    trace("rag", f"итог: {len(doc_results)} локальных, "
+                                 f"интернет ничего не добавил")
+            else:
+                trace("rag", f"итог: {len(doc_results)} локальных источников, "
+                             f"интернет не понадобился")
         else:
-            # плоский путь (сегменты выключены или источники не размечены)
-            search_queries = [req.text]
-            if not env_bool("QUERY_EXPANSION_DISABLED") and not env_bool("EVAL_DISABLE_QUERY_EXPANSION"):
-                try:
-                    search_queries = self._expand_query(req.text, max_queries)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("query expansion failed, using original: %s", exc)
-                    search_queries = [req.text]
-            trace("expand", f"{len(search_queries)} search queries: {search_queries}")
-
-            results = self._search_with_cache(search_queries, domains, max_results)
-            if not results and domains:
-                trace("search", "domain-restricted search empty, retrying without domain filter")
-                results = self._search_with_cache(search_queries, [], max_results)
-            if not results:
-                trace("search", "expanded search empty, retrying original question")
-                results = self._search_with_cache([req.text], [], max_results)
+            # 2-3. веб-путь по исходному вопросу (поведение до появления RAG)
+            results = self._web_search(req.text, seg_map, domains, max_queries,
+                                       max_results, trace)
             if not results:
                 results = _fallback_source_results(user_sources, max_results)
             if not results:
                 raise ErrNoResults
-            trace("search", f"{len(results)} sources gathered")
+            if seg_map:
+                trace("search", f"{len(results)} sources gathered across {len(seg_map)} segments")
+            else:
+                trace("search", f"{len(results)} sources gathered")
 
-        # 4. answer generation
-        answer = self._generate_answer(req.text, results, world_context, req.strategy, trace)
+            # 4. answer generation
+            answer = self._generate_answer(req.text, results, world_context, req.strategy, trace)
 
         # 5. critic / reflection (optional)
         if self._critic is not None and req.strategy.use_critic:
@@ -175,9 +205,10 @@ class ResearchPipeline:
                 answer, results, req.text, domains, world_context, req.strategy, trace
             )
 
-        # 5.5 блок «Разбивка по сегментам» (только в сегментном режиме)
-        if seg_map:
-            block = self._segment_report(req.text, results, seg_map, trace)
+        # 5.5 блок «Разбивка по сегментам» (сегменты источников + псевдосегмент документов)
+        report_seg_map = self._report_seg_map(seg_map, results)
+        if report_seg_map:
+            block = self._segment_report(req.text, results, report_seg_map, trace)
             if block:
                 answer = f"{answer}\n\n{block}"
 
@@ -194,6 +225,140 @@ class ResearchPipeline:
             self._store_memory_async(req.user_id, answer, results, req.text, req.strategy)
 
         return response
+
+    # --------------------------------------------------------------------- #
+    # RAG: ретрив по локальным документам, судья, дополнение из интернета
+    # --------------------------------------------------------------------- #
+
+    def _retrieve_docs(self, question: str, trace: Trace) -> List[SearchResult]:
+        """Поднять релевантные чанки из векторной БД.
+
+        Возвращает пустой список во всех случаях, когда RAG работать не должен —
+        тогда пайплайн уходит в обычный веб-поиск по исходному вопросу.
+        """
+        if self._retriever is None:
+            return []
+        if env_bool("RAG_DISABLED"):
+            trace("rag", "пропуск: RAG_DISABLED=1")
+            return []
+
+        total = self._retriever.count()
+        if total == 0:
+            trace("rag", "пропуск: корпус пуст — выполните `python -m ingest`")
+            return []
+
+        min_score = getattr(self._retriever, "min_score", 0.0)
+        results = self._retriever.retrieve(question)
+        if not results:
+            trace("rag", f"корпус: {total} чанк(ов); попаданий 0 "
+                         f"(отсечка {min_score:.2f}) — сразу в веб")
+            return []
+
+        scores = [r.score for r in results]
+        trace("rag", f"корпус: {total} чанк(ов); после отсечки {min_score:.2f} — "
+                     f"{len(results)} (скоры {max(scores):.2f}…{min(scores):.2f})")
+        for i, r in enumerate(results, start=1):
+            trace("rag", f"  [S{i}] {r.title} — {r.score:.2f}")
+
+        min_hits = self._config.rag_min_hits
+        if len(results) < min_hits:
+            trace("rag", f"попаданий {len(results)} < RAG_MIN_HITS={min_hits} — "
+                         f"сразу в веб, судью не зовём")
+            return []
+        return results
+
+    def _judge_docs(self, question: str, answer: str, doc_results: List[SearchResult],
+                    trace: Trace) -> Optional[JudgeResult]:
+        """Вердикт судьи о достаточности документов.
+
+        ``None`` — судья не работал (выключен или не настроен), веб не трогаем.
+        """
+        if self._judge is None:
+            trace("judge", "пропуск: судья не настроен")
+            return None
+        if env_bool("RAG_JUDGE_DISABLED"):
+            trace("judge", "пропуск: RAG_JUDGE_DISABLED=1")
+            return None
+
+        try:
+            verdict = self._judge.review(question, answer, doc_results)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("судья упал: %s", exc)
+            trace("judge", f"ошибка судьи ({exc}) — идём в веб")
+            return JudgeResult(sufficient=False, confidence=0.0, reason=str(exc))
+
+        min_conf = self._config.rag_judge_min_confidence
+        decision = "идём в веб" if verdict.needs_web(min_conf) else "документов достаточно"
+        trace("judge", f"sufficient={str(verdict.sufficient).lower()} "
+                       f"confidence={verdict.confidence:.2f} (порог {min_conf:.2f}) — {decision}")
+        if verdict.reason:
+            trace("judge", f"причина: {verdict.reason}")
+        return verdict
+
+    def _web_supplement(self, gaps: List[str], question: str, seg_map: dict,
+                        domains: List[str], max_queries: int, max_results: int,
+                        trace: Trace) -> List[SearchResult]:
+        """Догрузить веб-источники по пробелам, названным судьёй.
+
+        Каждый пробел идёт в тот же веб-поиск, что и обычный вопрос: сегментное
+        расширение -> доверенные домены -> откат в открытый веб.
+        """
+        queries = _normalize_critic_queries(gaps, max_queries)
+        if not queries:
+            trace("judge", "пробелы не сформулированы — ищем по исходному вопросу")
+            queries = [question]
+
+        merged: List[SearchResult] = []
+        for i, gap in enumerate(queries, start=1):
+            trace("judge", f"пробел {i}: {gap}")
+            found = self._web_search(gap, seg_map, domains, max_queries, max_results,
+                                     trace, label=f"[по пробелу {i}]")
+            if found:
+                merged, _ = _merge_search_results(merged, found, max_results)
+        return merged
+
+    def _web_search(self, question: str, seg_map: dict, domains: List[str],
+                    max_queries: int, max_results: int, trace: Trace,
+                    label: str = "") -> List[SearchResult]:
+        """Веб-поиск по одному вопросу: сегментный путь или плоский, с откатами."""
+        pfx = f"{label} " if label else ""
+        if seg_map:
+            results = self._segmented_search(question, seg_map, max_queries,
+                                             max_results, trace, label)
+            if not results:
+                trace("search", f"{pfx}сегментный поиск пуст, повтор по вопросу в открытом вебе")
+                results = self._search_with_cache([question], [], max_results)
+            return results
+
+        # плоский путь (сегменты выключены или источники не размечены)
+        search_queries = [question]
+        if not env_bool("QUERY_EXPANSION_DISABLED") and not env_bool("EVAL_DISABLE_QUERY_EXPANSION"):
+            try:
+                search_queries = self._expand_query(question, max_queries)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("query expansion failed, using original: %s", exc)
+                search_queries = [question]
+        trace("expand", f"{pfx}{len(search_queries)} search queries: {search_queries}")
+
+        results = self._search_with_cache(search_queries, domains, max_results)
+        if not results and domains:
+            trace("search", f"{pfx}domain-restricted search empty, retrying without domain filter")
+            results = self._search_with_cache(search_queries, [], max_results)
+        if not results:
+            trace("search", f"{pfx}expanded search empty, retrying original question")
+            results = self._search_with_cache([question], [], max_results)
+        return results
+
+    @staticmethod
+    def _report_seg_map(seg_map: dict, results: List[SearchResult]) -> dict:
+        """Сегменты для блока отчёта: документы идут первым псевдосегментом.
+
+        В сам поиск этот словарь не попадает — `docs` нечего искать в вебе.
+        """
+        has_docs = any(r.segment == SEGMENT_DOCS for r in results)
+        if not has_docs:
+            return dict(seg_map)
+        return {SEGMENT_DOCS: {"companies": [], "domains": []}, **seg_map}
 
     # --------------------------------------------------------------------- #
     # Answer generation
@@ -254,6 +419,8 @@ class ResearchPipeline:
                 "Companies": ", ".join(companies) if companies else "",
                 # сегмент рынка труда ищет вилки окладов и численность, а не новости
                 "SalaryFocus": segment == SEGMENT_HR and bool(companies),
+                # сегмент открытого кода ищет сами репозитории, а не новости о хостингах
+                "RepoFocus": segment == SEGMENT_OSS and bool(companies),
             },
         )
         user_prompt = prompts.render("query_expansion_user.tmpl", {"UserQuery": user_query})
@@ -272,7 +439,8 @@ class ResearchPipeline:
     # --------------------------------------------------------------------- #
 
     def _segmented_search(self, user_query: str, seg_map: dict, max_queries: int,
-                          max_results: int, trace: Trace) -> List[SearchResult]:
+                          max_results: int, trace: Trace,
+                          label: str = "") -> List[SearchResult]:
         """Поиск по каждому сегменту: доверенные домены сегмента, при пустом
         результате — откат в открытый веб (с названиями компаний в запросах).
 
@@ -280,6 +448,7 @@ class ResearchPipeline:
         список источников (дедуп по URL, сегменты в порядке ``seg_map``; первый
         нашедший сегмент побеждает при совпадении URL).
         """
+        pfx = f"{label} " if label else ""
         expansion_disabled = (env_bool("QUERY_EXPANSION_DISABLED")
                               or env_bool("EVAL_DISABLE_QUERY_EXPANSION"))
         seg_results: dict = {}
@@ -294,7 +463,7 @@ class ResearchPipeline:
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("segment %s query expansion failed: %s", seg, exc)
                     queries = [user_query]
-            trace("expand", f"[{seg}] {len(queries)} queries: {queries}")
+            trace("expand", f"{pfx}[{seg}] {len(queries)} queries: {queries}")
 
             results: List[SearchResult] = []
             if seg_domains:
@@ -308,16 +477,16 @@ class ResearchPipeline:
                 if web:
                     results, _ = _merge_search_results(results, web, max_results)
                 what = "зарплаты" if seg == SEGMENT_HR else "новости"
-                trace("search", f"[{seg}] доверенные домены + открытый веб ({what}): {len(results)}")
+                trace("search", f"{pfx}[{seg}] доверенные домены + открытый веб ({what}): {len(results)}")
             elif not results:
                 # доменный сегмент: открытый веб только когда доверенные домены пусты
-                trace("search", f"[{seg}] по доверенным доменам пусто, откат в открытый веб")
+                trace("search", f"{pfx}[{seg}] по доверенным доменам пусто, откат в открытый веб")
                 results = self._search_with_cache(queries, [], max_results)
 
             results = results[:SEGMENT_SOURCES_CAP]
             for r in results:
                 r.segment = seg
-            trace("search", f"[{seg}] {len(results)} sources")
+            trace("search", f"{pfx}[{seg}] {len(results)} sources")
             seg_results[seg] = results
 
         seen = set()
@@ -544,7 +713,12 @@ class ResearchPipeline:
     def _to_source_refs(self, results: List[SearchResult], trust_map: dict) -> List[SourceRef]:
         refs = []
         for i, r in enumerate(results):
-            trust = trust_map.get(extract_domain(r.url), TrustLevel.MEDIUM)
+            # чанки собственных документов доверяем безусловно: доменного ключа
+            # у doc://… нет, а trust_map строится только по веб-источникам
+            if r.segment == SEGMENT_DOCS:
+                trust = TrustLevel.HIGH
+            else:
+                trust = trust_map.get(extract_domain(r.url), TrustLevel.MEDIUM)
             refs.append(
                 SourceRef(
                     marker=f"[S{i + 1}]",

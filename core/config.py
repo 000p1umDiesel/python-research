@@ -35,6 +35,16 @@ def _env_int(key: str, default: int) -> int:
         return default
 
 
+def _env_float(key: str, default: float) -> float:
+    raw = os.getenv(key)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
 @dataclass
 class Config:
     # LLM
@@ -43,6 +53,21 @@ class Config:
     openai_base_url: str = "https://api.openai.com/v1"
     openai_model: str = "gpt-4o-mini"
     openai_temperature: float = 0.3
+
+    # Embeddings (RAG) — намеренно отдельный провайдер: чат и эмбеддинги часто
+    # живут по разным адресам, наследование OPENAI_* давало бы чужой ключ.
+    embedding_provider: str = "openai"  # "openai" | "mock"
+    embedding_api_key: str = ""
+    embedding_base_url: str = "https://api.openai.com/v1"
+    embedding_model: str = "text-embedding-3-small"
+    embedding_batch_size: int = 64
+
+    # RAG: пороги ретрива и судьи
+    rag_top_k: int = 8                  # сколько чанков поднимать из векторной БД
+    rag_min_score: float = 0.30         # отсечка по косинусной близости
+    rag_min_hits: int = 2               # меньше — сразу в веб, судью не зовём
+    rag_judge_min_confidence: float = 0.6
+    rag_max_tokens_per_chunk: int = 512
 
     # Search
     search_provider: str = "tavily"     # "tavily" | "mock"
@@ -65,6 +90,19 @@ class Config:
     def sources_path(self) -> Path:
         return self.data_dir / "sources.json"
 
+    @property
+    def docs_dir(self) -> Path:
+        """Каталог с исходными PDF (индексируется в векторную БД)."""
+        return self.data_dir.parent / "docs"
+
+    @property
+    def vectordb_path(self) -> Path:
+        return self.data_dir / "vectordb"
+
+    @property
+    def rag_manifest_path(self) -> Path:
+        return self.data_dir / "rag_manifest.json"
+
 
 def load() -> Config:
     """Load config from environment (after .env has been read by the caller)."""
@@ -73,6 +111,16 @@ def load() -> Config:
         openai_api_key=_env("OPENAI_API_KEY"),
         openai_base_url=_env("OPENAI_BASE_URL", "https://api.openai.com/v1"),
         openai_model=_env("OPENAI_MODEL", "gpt-4o-mini"),
+        embedding_provider=_env("EMBEDDING_PROVIDER", "openai"),
+        embedding_api_key=_env("EMBEDDING_API_KEY"),
+        embedding_base_url=_env("EMBEDDING_BASE_URL", "https://api.openai.com/v1"),
+        embedding_model=_env("EMBEDDING_MODEL", "text-embedding-3-small"),
+        embedding_batch_size=_env_int("EMBEDDING_BATCH_SIZE", 64),
+        rag_top_k=_env_int("RAG_TOP_K", 8),
+        rag_min_score=_env_float("RAG_MIN_SCORE", 0.30),
+        rag_min_hits=_env_int("RAG_MIN_HITS", 2),
+        rag_judge_min_confidence=_env_float("RAG_JUDGE_MIN_CONFIDENCE", 0.6),
+        rag_max_tokens_per_chunk=_env_int("RAG_MAX_TOKENS_PER_CHUNK", 512),
         search_provider=_env("SEARCH_PROVIDER", "tavily"),
         tavily_api_key=_env("TAVILY_API_KEY"),
         default_strategy=_env("DEFAULT_STRATEGY", "standard"),
@@ -90,6 +138,8 @@ def load() -> Config:
         cfg.llm_provider = "mock"
     if cfg.search_provider == "tavily" and not cfg.tavily_api_key:
         cfg.search_provider = "mock"
+    if cfg.embedding_provider == "openai" and not cfg.embedding_api_key:
+        cfg.embedding_provider = "mock"
 
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
     return cfg

@@ -1,3 +1,8 @@
 openai>=1.40
 tavily-python>=0.5
 python-dotenv>=1.0
+chromadb>=0.5
+
+[ingest]
+docling>=2.0
+tiktoken>=0.7

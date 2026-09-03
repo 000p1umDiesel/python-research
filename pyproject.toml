@@ -7,6 +7,15 @@ dependencies = [
     "openai>=1.40",
     "tavily-python>=0.5",
     "python-dotenv>=1.0",
+    "chromadb>=0.5",
+]
+
+[project.optional-dependencies]
+# docling тянет torch и весит ~1.5-2 ГБ, а нужен только на индексации PDF.
+# Ретрив в REPL обходится chromadb + openai, поэтому он вынесен в extra.
+ingest = [
+    "docling>=2.0",
+    "tiktoken>=0.7",
 ]
 
 [build-system]
@@ -14,7 +23,10 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["app", "cli", "core", "core.agents", "core.templates", "llm", "search", "store"]
+packages = [
+    "app", "cli", "core", "core.agents", "core.templates",
+    "ingest", "llm", "rag", "search", "store",
+]
 
 [tool.setuptools.package-data]
 "core.templates" = ["*.md", "*.tmpl"]

@@ -30,7 +30,7 @@ class OpenAIClient:
         base_url: str,
         model: str,
         temperature: float = 0.3,
-        timeout: float = 120.0,
+        timeout: float = 300.0,
     ) -> None:
         # Imported lazily so the rest of the app (and the mock provider) works
         # even if the openai package is not installed.

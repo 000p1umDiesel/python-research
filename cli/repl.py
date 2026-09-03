@@ -25,6 +25,7 @@ from core.models import (
     TrustLevel,
     strategy_for,
 )
+from core.judge import JudgeService
 from core.pipeline import PipelineConfig, ResearchPipeline
 from core.sources import SourceStore
 from llm.counting import CountingLLM
@@ -42,6 +43,8 @@ HELP = """\
   /remove <id>          — удалить источник по id
   /trust <id> <уровень> — уровень доверия: high | medium | low
   /seed                 — импортировать встроенный список источников
+  /docs                 — состояние корпуса локальных документов (RAG)
+  /ingest [--reindex]   — проиндексировать PDF из docs/ в векторную БД
   /verbose              — переключить показ промежуточных шагов агента
   /clear                — очистить кеш поиска (сброс контекста сессии)
   /exit, /quit          — выход
@@ -65,6 +68,19 @@ def _build_llm(cfg: config_mod.Config):
         )
     from llm.mock import MockLLMClient
     return MockLLMClient()
+
+
+def _build_retriever(cfg: config_mod.Config):
+    """Ретрив по локальным документам; None, если RAG собрать не удалось."""
+    try:
+        from ingest.factory import build_retriever
+    except ImportError:  # pragma: no cover
+        return None
+    try:
+        return build_retriever(cfg)
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger("cli.repl").warning("RAG недоступен: %s", exc)
+        return None
 
 
 def _build_search(cfg: config_mod.Config):
@@ -95,6 +111,10 @@ class Repl:
         self.sources = SourceStore(self.cfg.sources_path, seed_path)
         self.wm_store = WorldModelStore(self.cfg.db_path)
 
+        # локальные документы (RAG): ретрив + судья достаточности
+        self.retriever = _build_retriever(self.cfg)
+        judge = JudgeService(self.counting)
+
         # core components
         world_model = WorldModel(self.wm_store, self.counting)
         agents = new_all_agents(self.counting)
@@ -109,12 +129,16 @@ class Repl:
             config=PipelineConfig(
                 cache_ttl_sec=self.cfg.cache_ttl_sec,
                 search_timeout_sec=self.cfg.source_timeout_sec,
+                rag_min_hits=self.cfg.rag_min_hits,
+                rag_judge_min_confidence=self.cfg.rag_judge_min_confidence,
             ),
             critic=critic,
             critic_config=CriticConfig(max_retries=2, strict_mode=False),
             world_model=world_model,
             coordinator=coordinator,
             counting_llm=self.counting,
+            retriever=self.retriever,
+            judge=judge,
         )
 
         self.strategy_name = self.cfg.default_strategy
@@ -172,6 +196,10 @@ class Repl:
         elif cmd == "/seed":
             n = self.sources.import_seed()
             print(f"Импортировано источников: {n}")
+        elif cmd == "/docs":
+            self._docs_status()
+        elif cmd == "/ingest":
+            self._ingest(args)
         elif cmd == "/ask":
             self._ask(" ".join(args))
         else:
@@ -264,15 +292,77 @@ class Repl:
                 print(f"  {ref.marker} {ref.title} — {ref.url}  ({tags})")
         print(f"\n[LLM-запросов: {resp.usage.llm_requests}]")
 
+    # ------------------------------------------------------------------ #
+    # Локальные документы (RAG)
+    # ------------------------------------------------------------------ #
+
+    def _docs_status(self) -> None:
+        if self.retriever is None:
+            print("RAG недоступен: не установлен chromadb (`pip install chromadb`).")
+            return
+        from ingest.factory import build_indexer
+
+        chunks = self.retriever.count()
+        indexer = build_indexer(self.cfg)
+        manifest = indexer.load_manifest() if indexer is not None else {}
+        print(f"Каталог документов: {self.cfg.docs_dir}")
+        print(f"Векторная БД:       {self.cfg.vectordb_path}")
+        print(f"Эмбеддинги:         {self.cfg.embedding_provider} / "
+              f"{'mock' if self.cfg.embedding_provider == 'mock' else self.cfg.embedding_model}")
+        print(f"Документов:         {len(manifest)}")
+        print(f"Чанков:             {chunks}")
+        print(f"Пороги: RAG_TOP_K={self.cfg.rag_top_k} "
+              f"RAG_MIN_SCORE={self.cfg.rag_min_score:.2f} "
+              f"RAG_MIN_HITS={self.cfg.rag_min_hits} "
+              f"RAG_JUDGE_MIN_CONFIDENCE={self.cfg.rag_judge_min_confidence:.2f}")
+        if not chunks:
+            print("Корпус пуст — выполните /ingest или `python -m ingest`.")
+
+    def _ingest(self, args) -> None:
+        """Индексация из REPL. Для больших корпусов лучше `python -m ingest`:
+        разбор PDF занимает минуты и блокирует ввод."""
+        from ingest.factory import build_indexer
+
+        indexer = build_indexer(self.cfg)
+        if indexer is None:
+            print("RAG недоступен: не установлен chromadb (`pip install chromadb`).")
+            return
+        reindex = "--reindex" in args
+        try:
+            stats = indexer.index(self.cfg.docs_dir, reindex=reindex, progress=print)
+        except Exception as exc:  # noqa: BLE001
+            print(f"Ошибка индексации: {exc}")
+            return
+        print(f"Готово: проиндексировано {stats.files_indexed}, "
+              f"без изменений {stats.files_skipped}, ошибок {stats.files_failed}, "
+              f"чанков добавлено {stats.chunks_indexed}.")
+        for err in stats.errors:
+            print(f"  - {err}")
+
     def _banner(self) -> None:
         print("=" * 60)
         print(" Fintech Researcher — терминальный агент")
         print(f" LLM: {self.cfg.llm_provider} ({self.cfg.openai_model})   "
               f"Поиск: {self.cfg.search_provider}")
+        print(f" Документы (RAG): {self._rag_banner()}")
         print(f" Стратегия: {self.strategy_name}.  /help — команды.")
         if self.cfg.llm_provider == "mock" or self.cfg.search_provider == "mock":
             print(" ⚠ Работает в MOCK-режиме (нет ключей OPENAI_API_KEY / TAVILY_API_KEY).")
+        if self.cfg.embedding_provider == "mock" and self.retriever is not None:
+            print(" ⚠ Эмбеддинги в MOCK-режиме (нет EMBEDDING_API_KEY) — поиск по документам"
+                  " неосмысленный.")
         print("=" * 60)
+
+
+    def _rag_banner(self) -> str:
+        if self.retriever is None:
+            return "выключены (нет chromadb)"
+        chunks = self.retriever.count()
+        if chunks == 0:
+            return "корпус пуст (/ingest)"
+        model = ("mock" if self.cfg.embedding_provider == "mock"
+                 else self.cfg.embedding_model)
+        return f"{chunks} чанк(ов), эмбеддинги: {model}"
 
 
 def main() -> None:
