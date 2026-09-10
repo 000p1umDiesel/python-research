@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -29,6 +30,7 @@ from .agents.base import AgentRequest
 from .cache import TTLCache
 from .config import env_bool
 from .judge import JudgeResult
+from .planner import STATIC_PLAN, QueryPlan
 from .segments import (
     SEGMENT_DOCS,
     SEGMENT_HR,
@@ -87,8 +89,10 @@ class ResearchPipeline:
         world_model=None,
         coordinator=None,
         counting_llm=None,          # for the verbose LLM-request tally
+        counting_search=None,       # то же для запросов к поисковому провайдеру
         retriever=None,             # rag.retriever.DocRetriever
         judge=None,                 # core.judge.JudgeService
+        planner=None,               # core.planner.PlanService
     ) -> None:
         self._sources = sources
         self._llm = llm_client
@@ -100,8 +104,10 @@ class ResearchPipeline:
         self._world_model = world_model
         self._coordinator = coordinator
         self._counting_llm = counting_llm
+        self._counting_search = counting_search
         self._retriever = retriever
         self._judge = judge
+        self._planner = planner
 
     # --------------------------------------------------------------------- #
     # Entry point
@@ -110,6 +116,7 @@ class ResearchPipeline:
     def process(self, req: QueryRequest, trace: Optional[Trace] = None) -> QueryResponse:
         trace = trace or _noop_trace
         calls_before = self._counting_llm.calls if self._counting_llm else 0
+        searches_before = self._counting_search.calls if self._counting_search else 0
 
         req.validate()
         req.sanitize()
@@ -153,10 +160,16 @@ class ResearchPipeline:
         if env_bool("SEGMENTS_ENABLED", True):
             seg_map = group_sources_by_segment(user_sources)
 
+        # 0. план запроса: какие сегменты искать, кто анализирует, какой формы отчёт.
+        # Строится один раз и дальше протаскивается по конвейеру.
+        plan = self._build_plan(req.text, seg_map, world_context, trace)
+        seg_map = _plan_seg_map(seg_map, plan, trace)
+
         if doc_results:
             # 3. ответ по документам — те же мультиагенты, что и по вебу
             results = doc_results
-            answer = self._generate_answer(req.text, results, world_context, req.strategy, trace)
+            answer = self._generate_answer(req.text, results, world_context, req.strategy,
+                                           plan, trace)
 
             # 3.5 судья: хватает ли внутренних документов
             verdict = self._judge_docs(req.text, answer, doc_results, trace)
@@ -176,7 +189,7 @@ class ResearchPipeline:
                 if web_results:
                     results = doc_results + web_results
                     answer = self._generate_answer(
-                        req.text, results, world_context, req.strategy, trace
+                        req.text, results, world_context, req.strategy, plan, trace
                     )
                     trace("rag", f"итог: {len(doc_results)} локальных + "
                                  f"{len(web_results)} веб-источников")
@@ -200,18 +213,24 @@ class ResearchPipeline:
                 trace("search", f"{len(results)} sources gathered")
 
             # 4. answer generation
-            answer = self._generate_answer(req.text, results, world_context, req.strategy, trace)
+            answer = self._generate_answer(req.text, results, world_context, req.strategy,
+                                           plan, trace)
 
-        # 5. critic / reflection (optional)
+        # 5. critic / reflection (optional) + структурная сверка ответа с планом
         if self._critic is not None and req.strategy.use_critic:
             answer, results = self._review_with_critic(
-                answer, results, req.text, domains, world_context, req.strategy, trace
+                answer, results, req.text, domains, world_context, req.strategy, plan, trace
             )
+        else:
+            # у quick/standard критика нет (use_critic только у deep), поэтому
+            # расхождение с планом можно лишь показать — переписывать некому
+            for issue in _structural_issues(answer, plan):
+                trace("plan", f"расхождение с планом (не исправлено): {issue}")
 
         # 5.5 блок «Разбивка по сегментам» (сегменты источников + псевдосегмент документов)
         report_seg_map = self._report_seg_map(seg_map, results)
         if report_seg_map:
-            block = self._segment_report(req.text, results, report_seg_map, trace)
+            block = self._segment_report(req.text, results, report_seg_map, plan, trace)
             if block:
                 answer = f"{answer}\n\n{block}"
 
@@ -219,7 +238,9 @@ class ResearchPipeline:
             text=answer,
             sources=self._to_source_refs(results, trust_map),
             usage=UsageMetrics(
-                llm_requests=(self._counting_llm.calls - calls_before) if self._counting_llm else 0
+                llm_requests=(self._counting_llm.calls - calls_before) if self._counting_llm else 0,
+                search_requests=((self._counting_search.calls - searches_before)
+                                 if self._counting_search else 0),
             ),
         )
 
@@ -228,6 +249,27 @@ class ResearchPipeline:
             self._store_memory_async(req.user_id, answer, results, req.text, req.strategy)
 
         return response
+
+    # --------------------------------------------------------------------- #
+    # План запроса (шаг 0)
+    # --------------------------------------------------------------------- #
+
+    def _build_plan(self, question: str, seg_map: dict, world_context: str,
+                    trace: Trace) -> QueryPlan:
+        """План запроса; при любой неудаче — ``STATIC_PLAN``, то есть прежнее поведение."""
+        if self._planner is None or env_bool("PLANNER_DISABLED"):
+            trace("plan", "планировщик выключен — все сегменты, отбор агентов по "
+                          "ключевым словам, полный продуктовый бриф")
+            return STATIC_PLAN
+        try:
+            plan = self._planner.build(question, seg_map, world_context)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("планировщик упал: %s", exc)
+            trace("plan", f"ошибка планировщика ({exc}) — работаем по-старому")
+            return STATIC_PLAN
+        for line in plan.describe():
+            trace("plan", line)
+        return plan
 
     # --------------------------------------------------------------------- #
     # RAG: ретрив по локальным документам, судья, дополнение из интернета
@@ -323,20 +365,29 @@ class ResearchPipeline:
         merged: List[SearchResult] = []
         for i, gap in enumerate(queries, start=1):
             trace("judge", f"пробел {i}: {gap}")
+            # expand=False: пробел судьи — уже готовый самостоятельный поисковый
+            # запрос (этого прямо требует judge_system.md). Повторное расширение
+            # размывало его вокруг компаний сегмента: технический пробел
+            # превращался в «зарплата AI-инженер 2026» для hr и в «Сбер новости»
+            # для rf, то есть в чистое сжигание кредитов.
             found = self._web_search(gap, seg_map, domains, max_queries, max_results,
-                                     trace, label=f"[по пробелу {i}]")
+                                     trace, label=f"[по пробелу {i}]", expand=False)
             if found:
                 merged, _ = _merge_search_results(merged, found, max_results)
         return merged
 
     def _web_search(self, question: str, seg_map: dict, domains: List[str],
                     max_queries: int, max_results: int, trace: Trace,
-                    label: str = "") -> List[SearchResult]:
-        """Веб-поиск по одному вопросу: сегментный путь или плоский, с откатами."""
+                    label: str = "", expand: bool = True) -> List[SearchResult]:
+        """Веб-поиск по одному вопросу: сегментный путь или плоский, с откатами.
+
+        ``expand=False`` — искать ровно по переданной строке, без LLM-расширения
+        (используется для пробелов судьи: они уже сформулированы как запросы).
+        """
         pfx = f"{label} " if label else ""
         if seg_map:
             results = self._segmented_search(question, seg_map, max_queries,
-                                             max_results, trace, label)
+                                             max_results, trace, label, expand)
             if not results:
                 trace("search", f"{pfx}сегментный поиск пуст, повтор по вопросу в открытом вебе")
                 results = self._search_with_cache([question], [], max_results)
@@ -344,7 +395,7 @@ class ResearchPipeline:
 
         # плоский путь (сегменты выключены или источники не размечены)
         search_queries = [question]
-        if not env_bool("QUERY_EXPANSION_DISABLED") and not env_bool("EVAL_DISABLE_QUERY_EXPANSION"):
+        if expand and not env_bool("QUERY_EXPANSION_DISABLED") and not env_bool("EVAL_DISABLE_QUERY_EXPANSION"):
             try:
                 search_queries = self._expand_query(question, max_queries)
             except Exception as exc:  # noqa: BLE001
@@ -377,7 +428,9 @@ class ResearchPipeline:
     # --------------------------------------------------------------------- #
 
     def _generate_answer(self, question: str, results: List[SearchResult],
-                         world_context: str, strategy, trace: Trace) -> str:
+                         world_context: str, strategy, plan: QueryPlan,
+                         trace: Trace) -> str:
+        brief = company.brief_rules(plan)
         if self._coordinator is not None and not env_bool("AGENT_COORDINATOR_DISABLED"):
             try:
                 coord_resp = self._coordinator.process(
@@ -386,6 +439,8 @@ class ResearchPipeline:
                         search_results=results,
                         context=world_context,
                         strategy=strategy,
+                        brief_rules=brief,
+                        agents=list(plan.agents),
                     )
                 )
             except Exception as exc:  # noqa: BLE001
@@ -395,10 +450,10 @@ class ResearchPipeline:
                     trace("agents", f"used {len(coord_resp.agents_used)} agents: {coord_resp.agents_used}")
                     return coord_resp.final_answer
         trace("analyze", "single-shot analysis")
-        return self._analyze(question, results, world_context)
+        return self._analyze(question, results, world_context, brief)
 
     def _analyze(self, user_query: str, results: List[SearchResult],
-                 world_context: str = "") -> str:
+                 world_context: str = "", brief_rules: str = "") -> str:
         user_prompt = prompts.render(
             "analysis_user.tmpl",
             {
@@ -409,7 +464,7 @@ class ResearchPipeline:
             },
         )
         system_prompt = prompts.render(
-            "analysis_system.md", {"ProductRules": company.product_rules()}
+            "analysis_system.md", {"ProductRules": brief_rules}
         )
         return self._llm.complete_with_system(system_prompt, user_prompt)
 
@@ -419,7 +474,7 @@ class ResearchPipeline:
 
     def _expand_query(self, user_query: str, max_queries: int,
                       companies: Optional[List[str]] = None,
-                      segment: str = "") -> List[str]:
+                      segment: str = "", focus: str = "") -> List[str]:
         from datetime import datetime
         current_year = datetime.now().year
         system_prompt = prompts.render(
@@ -433,6 +488,8 @@ class ResearchPipeline:
                 "SalaryFocus": segment == SEGMENT_HR and bool(companies),
                 # сегмент открытого кода ищет сами репозитории, а не новости о хостингах
                 "RepoFocus": segment == SEGMENT_OSS and bool(companies),
+                # что именно искать в этом сегменте по этому вопросу (из плана)
+                "Focus": focus,
             },
         )
         user_prompt = prompts.render("query_expansion_user.tmpl", {"UserQuery": user_query})
@@ -452,7 +509,7 @@ class ResearchPipeline:
 
     def _segmented_search(self, user_query: str, seg_map: dict, max_queries: int,
                           max_results: int, trace: Trace,
-                          label: str = "") -> List[SearchResult]:
+                          label: str = "", expand: bool = True) -> List[SearchResult]:
         """Поиск по каждому сегменту: доверенные домены сегмента, при пустом
         результате — откат в открытый веб (с названиями компаний в запросах).
 
@@ -461,17 +518,20 @@ class ResearchPipeline:
         нашедший сегмент побеждает при совпадении URL).
         """
         pfx = f"{label} " if label else ""
-        expansion_disabled = (env_bool("QUERY_EXPANSION_DISABLED")
+        expansion_disabled = (not expand
+                              or env_bool("QUERY_EXPANSION_DISABLED")
                               or env_bool("EVAL_DISABLE_QUERY_EXPANSION"))
         seg_results: dict = {}
         for seg, info in seg_map.items():
             companies = info.get("companies", [])
             seg_domains = info.get("domains", [])
+            focus = info.get("focus", "")
             if expansion_disabled:
                 queries = [user_query]
             else:
                 try:
-                    queries = self._expand_query(user_query, max_queries, companies, seg)
+                    queries = self._expand_query(user_query, max_queries, companies,
+                                                 seg, focus)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("segment %s query expansion failed: %s", seg, exc)
                     queries = [user_query]
@@ -512,7 +572,7 @@ class ResearchPipeline:
         return merged
 
     def _segment_report(self, question: str, results: List[SearchResult], seg_map: dict,
-                        trace: Trace) -> str:
+                        plan: QueryPlan, trace: Trace) -> str:
         """Сгенерировать блок «Разбивка по сегментам» из размеченных источников.
 
         Использует те же сквозные индексы [S#], что и итоговый список источников
@@ -539,9 +599,13 @@ class ResearchPipeline:
             return ""
 
         try:
-            # системный промпт блока статичен: продуктовые разделы формирует основная
-            # часть отчёта, блок сегментов даёт только фактуру и ссылки
-            sys_prompt = prompts.text("segment_report_system.tmpl")
+            # блок сегментов даёт только фактуру и ссылки; какие таблицы в нём
+            # уместны и какие разделы не надо дублировать — решает план запроса
+            sys_prompt = prompts.render("segment_report_system.tmpl", {
+                "SalaryTable": plan.need("salary_bands"),
+                "RepoTable": plan.need("repos"),
+                "Sections": "; ".join(plan.section_titles()),
+            })
             user_prompt = prompts.render(
                 "segment_report_user.tmpl",
                 {
@@ -623,18 +687,30 @@ class ResearchPipeline:
 
     def _review_with_critic(self, answer: str, sources: List[SearchResult], question: str,
                             domains: List[str], world_context: str, strategy,
-                            trace: Trace) -> tuple:
+                            plan: QueryPlan, trace: Trace) -> tuple:
         current_answer = answer
         current_sources = sources
         max_retries = self._critic_config.max_retries
         strict = self._critic_config.strict_mode
 
+        brief = company.brief_rules(plan)
         for attempt in range(max_retries + 1):
             try:
-                result = self._critic.review(current_answer, current_sources, question)
+                result = self._critic.review(current_answer, current_sources, question,
+                                             brief, plan.is_product())
             except Exception as exc:  # noqa: BLE001
                 logger.warning("critic review failed, returning current answer: %s", exc)
                 return current_answer, current_sources
+
+            # уровень 3 принуждения: заголовки ответа сверяются с планом кодом,
+            # а расхождения уходят критику как обычные замечания — переписывать
+            # ответ он уже умеет
+            structural = _structural_issues(current_answer, plan)
+            if structural:
+                result.issues = list(result.issues) + structural
+                result.approved = False
+                for issue in structural:
+                    trace("plan", f"расхождение с планом: {issue}")
 
             trace(
                 "critic",
@@ -653,7 +729,7 @@ class ResearchPipeline:
                 if ok:
                     try:
                         current_answer = self._generate_answer(
-                            question, updated_sources, world_context, strategy, trace
+                            question, updated_sources, world_context, strategy, plan, trace
                         )
                         current_sources = updated_sources
                         continue
@@ -671,7 +747,8 @@ class ResearchPipeline:
                 return current_answer, current_sources
 
             try:
-                current_answer = self._improve_answer(current_answer, result, current_sources, question)
+                current_answer = self._improve_answer(current_answer, result,
+                                                      current_sources, question, brief)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("failed to improve answer, returning current: %s", exc)
                 return current_answer, current_sources
@@ -699,7 +776,7 @@ class ResearchPipeline:
         return merged, True
 
     def _improve_answer(self, current_answer: str, critic_result, sources: List[SearchResult],
-                        question: str) -> str:
+                        question: str, brief_rules: str = "") -> str:
         issues = [{"Index": i + 1, "Text": t} for i, t in enumerate(critic_result.issues)]
         suggestions = critic_result.suggestions[:3]
         user_prompt = prompts.render(
@@ -714,7 +791,7 @@ class ResearchPipeline:
             },
         )
         system_prompt = prompts.render(
-            "answer_improvement_system.md", {"ProductRules": company.product_rules()}
+            "answer_improvement_system.md", {"ProductRules": brief_rules}
         )
         return self._llm.complete_with_system(system_prompt, user_prompt)
 
@@ -760,6 +837,80 @@ class ResearchPipeline:
 
 def _normalize_query(q: str) -> str:
     return " ".join(q.lower().strip().split())
+
+
+def _plan_seg_map(seg_map: dict, plan: QueryPlan, trace: Trace) -> dict:
+    """Сузить сегменты до тех, что назвал план, и подставить его компании и фокус.
+
+    Пустой список сегментов в плане — все сегменты (прежнее поведение): сузить набор
+    до нуля хуже, чем не сужать вовсе. Порядок берётся из плана, а значит он же
+    задаёт порядок сквозных номеров [S#] в отчёте.
+    """
+    if not seg_map or not plan.segments:
+        return seg_map
+    out: dict = {}
+    for sp in plan.segments:
+        info = seg_map.get(sp.key)
+        if info is None:
+            continue
+        out[sp.key] = {
+            # компании из плана — вместо случайной выборки round-robin по всему
+            # списку сегмента (в consulting их 35, в запросы попадали первые пять)
+            "companies": sp.companies or info.get("companies", []),
+            "domains": info.get("domains", []),
+            "focus": sp.focus,
+        }
+    if not out:
+        return seg_map
+    dropped = [k for k in seg_map if k not in out]
+    if dropped:
+        trace("plan", f"сегменты по плану: {', '.join(out)}; "
+                      f"пропущены: {', '.join(dropped)}")
+    return out
+
+
+# Заголовки разделов ответа: ровно «## », без «### » (подразделы плану не подчиняются).
+_SECTION_HEADING = re.compile(r"^##[ \t]+([^#\n].*?)[ \t]*$", re.MULTILINE)
+
+
+def _normalize_heading(title: str) -> str:
+    """Нормализация для нечёткого сравнения заголовка с разделом плана."""
+    cleaned = re.sub(r"[^0-9a-zа-яё ]+", " ", title.lower().replace("ё", "е"))
+    return " ".join(cleaned.split())
+
+
+def _headings_match(a: str, b: str) -> bool:
+    """«Метрики качества» и «Метрики качества и как их мерить» — один раздел."""
+    if not a or not b:
+        return False
+    return a == b or a in b or b in a
+
+
+def _structural_issues(answer: str, plan: QueryPlan) -> List[str]:
+    """Сверить заголовки ответа с разделами плана (уровень 3 принуждения).
+
+    Без LLM: заголовки собираются регуляркой, сравнение нечёткое по
+    нормализованному тексту. Возвращает замечания для критика.
+    """
+    planned = plan.section_titles()
+    if not planned:
+        return []
+    found = [h.strip() for h in _SECTION_HEADING.findall(answer)]
+    norm_found = {h: _normalize_heading(h) for h in found}
+    norm_planned = {t: _normalize_heading(t) for t in planned}
+
+    issues = []
+    missing = [t for t, nt in norm_planned.items()
+               if not any(_headings_match(nt, nf) for nf in norm_found.values())]
+    if missing:
+        issues.append("в ответе нет разделов, предусмотренных планом: "
+                      + "; ".join(missing) + ". Добавьте их с этими заголовками.")
+    extra = [h for h, nh in norm_found.items()
+             if not any(_headings_match(nh, nt) for nt in norm_planned.values())]
+    if extra:
+        issues.append("в ответе есть разделы сверх плана: " + "; ".join(extra)
+                      + ". Уберите их или перенесите содержание в разделы плана.")
+    return issues
 
 
 def _prompt_sources(results: List[SearchResult], max_content: int) -> List[dict]:

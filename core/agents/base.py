@@ -33,6 +33,10 @@ class AgentRequest:
     context: str = ""              # from World Model
     strategy: Optional[Strategy] = None
     mandate: str = ""
+    # требования к форме отчёта, собранные под план запроса (company.brief_rules)
+    brief_rules: str = ""
+    # ключи агентов из плана; пусто — отбор по ключевым словам, как раньше
+    agents: List[str] = field(default_factory=list)
 
     def validate(self) -> None:
         if not self.question.strip():
@@ -58,15 +62,33 @@ def structured_output_enabled() -> bool:
 
 class BaseAgent:
     def __init__(self, name: str, expertise: List[str], keywords: List[str],
-                 system_prompt: str, llm_client) -> None:
+                 llm_client, key: str = "", prompt_file: str = "",
+                 system_prompt: str = "") -> None:
+        self._key = key or name
         self._name = name
         self._expertise = expertise
         self._keywords = keywords
+        self._prompt_file = prompt_file
         self._system_prompt = system_prompt
         self._llm = llm_client
 
+    def key(self) -> str:
+        """Ключ типа агента (tech/market/...) — им оперирует план запроса."""
+        return self._key
+
     def name(self) -> str:
         return self._name
+
+    def system_prompt(self, brief_rules: str = "") -> str:
+        """Системный промпт агента с правилами отчёта под текущий план.
+
+        Рендерится на КАЖДЫЙ запрос: правила зависят от плана, а агенты создаются
+        один раз при старте. Готовый ``system_prompt`` из конструктора (тесты,
+        самодельные агенты) имеет приоритет.
+        """
+        if self._system_prompt:
+            return self._system_prompt
+        return prompts.render(self._prompt_file, {"ProductRules": brief_rules})
 
     def expertise(self) -> List[str]:
         return self._expertise
@@ -87,7 +109,8 @@ class BaseAgent:
 
         user_prompt = _build_user_prompt(req)
         try:
-            content = self._llm.complete_with_system(self._system_prompt, user_prompt)
+            content = self._llm.complete_with_system(
+                self.system_prompt(req.brief_rules), user_prompt)
         except Exception as exc:  # noqa: BLE001
             logger.error("LLM call failed: %s", exc)
             raise

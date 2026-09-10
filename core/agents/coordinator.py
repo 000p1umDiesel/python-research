@@ -78,8 +78,11 @@ class Coordinator:
         req.validate()
 
         max_agents = self._max_agents_for(req.strategy)
-        selected = self._select_agents(req.question, max_agents)
-        if _planner_enabled():
+        # состав агентов задаёт план запроса; пустой список — старый keyword-роутинг
+        selected = self._agents_from_plan(req.agents, max_agents)
+        if not selected:
+            selected = self._select_agents(req.question, max_agents)
+        if not req.agents and _planner_enabled():
             try:
                 planned = self._plan_agents(req, max_agents)
                 if planned:
@@ -100,7 +103,7 @@ class Coordinator:
         if len(responses) == 1:
             answer = responses[0].content
         else:
-            answer = self._synthesize(responses, req.question)
+            answer = self._synthesize(responses, req.question, req.brief_rules)
 
         return CoordinatorResponse(
             final_answer=answer,
@@ -121,6 +124,18 @@ class Coordinator:
         if not result:  # fallback: take all
             result = [a for a, _ in scored]
         return result[:max_agents]
+
+    def _agents_from_plan(self, keys: List[str], max_agents: int) -> List[BaseAgent]:
+        """Отобрать агентов по ключам из плана, в порядке плана."""
+        if not keys:
+            return []
+        by_key = {a.key(): a for a in self._agents if a is not None}
+        selected = []
+        for key in keys:
+            agent = by_key.get(key)
+            if agent is not None and agent not in selected:
+                selected.append(agent)
+        return selected[:max_agents]
 
     def _plan_agents(self, req: AgentRequest, max_agents: int) -> List[BaseAgent]:
         if self._llm is None:
@@ -205,6 +220,7 @@ class Coordinator:
             context=req.context,
             strategy=req.strategy,
             mandate=mandate,
+            brief_rules=req.brief_rules,
         )
 
     def _build_mandate(self, agent: BaseAgent, question: str,
@@ -225,7 +241,8 @@ class Coordinator:
         parts.append("Return only findings inside this mandate.")
         return "".join(parts)
 
-    def _synthesize(self, responses: List[AgentResponse], question: str) -> str:
+    def _synthesize(self, responses: List[AgentResponse], question: str,
+                    brief_rules: str = "") -> str:
         if not responses:
             return ""
         buf = []
@@ -235,7 +252,7 @@ class Coordinator:
         from .. import company, prompts  # local import to avoid cycle at module load
         sys_prompt = prompts.render(
             "synthesizer_system.tmpl",
-            {"Responses": "".join(buf), "ProductRules": company.product_rules()},
+            {"Responses": "".join(buf), "ProductRules": brief_rules},
         )
         user_prompt = prompts.render(
             "synthesizer_user.tmpl",

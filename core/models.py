@@ -197,6 +197,7 @@ class UsageMetrics:
     output_tokens: int = 0
     total_tokens: int = 0
     llm_requests: int = 0
+    search_requests: int = 0     # обращений к поисковому провайдеру (мимо кеша)
     cost_usd: float = 0.0
 
 

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional
 
-from .. import company, prompts
 from .base import BaseAgent
 
 # AgentType values (port of agent.go AgentType constants)
@@ -15,6 +14,10 @@ AGENT_TECH = "tech"
 AGENT_MARKET = "market"
 AGENT_REGULATORY = "regulatory"
 AGENT_TRENDS = "trends"
+
+# Канонический список ключей агентов: по нему планировщик проверяет своё поле
+# ``agents``, а координатор отбирает исполнителей.
+AGENT_TYPES = (AGENT_TECH, AGENT_MARKET, AGENT_REGULATORY, AGENT_TRENDS)
 
 
 _SPECS: Dict[str, dict] = {
@@ -82,17 +85,27 @@ _SPECS: Dict[str, dict] = {
 }
 
 
+def agent_catalog() -> List[dict]:
+    """Каталог агентов для промпта планировщика: ключ + чем занимается."""
+    return [
+        {"Key": key, "Name": _SPECS[key]["name"],
+         "Expertise": ", ".join(_SPECS[key]["expertise"])}
+        for key in AGENT_TYPES
+    ]
+
+
 def new_agent(agent_type: str, llm_client) -> Optional[BaseAgent]:
     spec = _SPECS.get(agent_type)
     if spec is None:
         return None
+    # Системный промпт НЕ рендерится здесь: правила отчёта зависят от плана запроса,
+    # а агенты создаются один раз на запуск. Рендерит сам агент, на каждый запрос.
     return BaseAgent(
+        key=agent_type,
         name=spec["name"],
         expertise=spec["expertise"],
         keywords=spec["keywords"],
-        system_prompt=prompts.render(
-            spec["prompt_file"], {"ProductRules": company.product_rules()}
-        ),
+        prompt_file=spec["prompt_file"],
         llm_client=llm_client,
     )
 

@@ -26,6 +26,7 @@ from ..core.models import (
     strategy_for,
 )
 from ..core.pipeline import PipelineConfig, ResearchPipeline
+from ..core.planner import PlanService
 from ..ingest.factory import (
     build_embedder,
     build_giga,
@@ -83,6 +84,8 @@ class Repl:
         coordinator = Coordinator(agents, self.counting)
         critic = CriticService(self.counting, CriticConfig(max_retries=2, strict_mode=False))
         judge = JudgeService(self.counting)
+        # План строится тем же клиентом: его запросы должны попадать в счётчик /verbose.
+        planner = PlanService(self.counting)
 
         self.pipeline = ResearchPipeline(
             llm_client=self.counting,
@@ -97,6 +100,7 @@ class Repl:
             coordinator=coordinator,
             counting_llm=self.counting,
             judge=judge,
+            planner=planner,
         )
 
         self.strategy_name = self.cfg.default_strategy

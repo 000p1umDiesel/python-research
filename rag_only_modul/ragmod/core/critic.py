@@ -19,10 +19,18 @@ from .models import CriticConfig, CriticResult
 logger = logging.getLogger("core.critic")
 
 
-def critic_system_prompt() -> str:
-    """Системный промпт критика: продуктовые правила подмешиваются на месте, а не
-    фиксируются на импорте модуля (флаги окружения читаются в рантайме)."""
-    return prompts.render("critic_system.md", {"ProductRules": company.product_rules()})
+def critic_system_prompt(brief_rules: str = "", product_check: bool = True) -> str:
+    """Системный промпт критика.
+
+    Правила отчёта подмешиваются на месте (а не на импорте модуля): они зависят от
+    плана запроса, а флаги окружения читаются в рантайме. ``product_check`` включает
+    отдельный пункт проверки продуктовой полноты — на непродуктовом вопросе он
+    заставлял бы критика требовать KPI и план на 12 месяцев там, где их не просили.
+    """
+    return prompts.render("critic_system.md", {
+        "ProductRules": brief_rules,
+        "ProductCheck": product_check,
+    })
 
 
 class CriticService:
@@ -30,10 +38,12 @@ class CriticService:
         self._llm = llm_client
         self._config = config
 
-    def review(self, answer: str, sources: List[DocResult], question: str) -> CriticResult:
+    def review(self, answer: str, sources: List[DocResult], question: str,
+               brief_rules: str = "", product_check: bool = True) -> CriticResult:
         logger.info("reviewing answer: len=%d sources=%d", len(answer), len(sources))
         user_prompt = self._build_prompt(answer, sources, question)
-        response = self._llm.complete_with_system(critic_system_prompt(), user_prompt)
+        response = self._llm.complete_with_system(
+            critic_system_prompt(brief_rules, product_check), user_prompt)
         result = self._parse_response(response)
         logger.info(
             "review completed: approved=%s issues=%d confidence=%.2f",

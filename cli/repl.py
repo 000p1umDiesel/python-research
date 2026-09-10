@@ -27,8 +27,10 @@ from core.models import (
 )
 from core.judge import JudgeService
 from core.pipeline import PipelineConfig, ResearchPipeline
+from core.planner import PlanService
 from core.sources import SourceStore
 from llm.counting import CountingLLM
+from search.counting import CountingSearch
 from store.worldmodel_sqlite import WorldModelStore
 
 USER_ID = 1  # single local user (port of defaultEvalUserID)
@@ -106,7 +108,7 @@ class Repl:
 
         # LLM (wrapped for the verbose request tally) + search
         self.counting = CountingLLM(_build_llm(self.cfg))
-        self.search = _build_search(self.cfg)
+        self.search = CountingSearch(_build_search(self.cfg))
 
         # stores
         seed_path = self.cfg.data_dir.parent / "core" / "seed_sources.json"
@@ -121,7 +123,8 @@ class Repl:
         world_model = WorldModel(self.wm_store, self.counting)
         agents = new_all_agents(self.counting)
         coordinator = Coordinator(agents, self.counting)
-        critic = CriticService(self.counting, CriticConfig(max_retries=2, strict_mode=False))
+        critic = CriticService(self.counting, CriticConfig(max_retries=1, strict_mode=False))
+        planner = PlanService(self.counting)
 
         self.pipeline = ResearchPipeline(
             sources=self.sources,
@@ -136,12 +139,14 @@ class Repl:
                 rag_max_gaps=self.cfg.rag_max_gaps,
             ),
             critic=critic,
-            critic_config=CriticConfig(max_retries=2, strict_mode=False),
+            critic_config=CriticConfig(max_retries=1, strict_mode=False),
             world_model=world_model,
             coordinator=coordinator,
             counting_llm=self.counting,
+            counting_search=self.search,
             retriever=self.retriever,
             judge=judge,
+            planner=planner,
         )
 
         self.strategy_name = self.cfg.default_strategy
@@ -293,7 +298,8 @@ class Repl:
                 if ref.segment:
                     tags += f", {ref.segment}"
                 print(f"  {ref.marker} {ref.title} — {ref.url}  ({tags})")
-        print(f"\n[LLM-запросов: {resp.usage.llm_requests}]")
+        print(f"\n[LLM-запросов: {resp.usage.llm_requests}, "
+              f"поисковых запросов: {resp.usage.search_requests}]")
 
     # ------------------------------------------------------------------ #
     # Локальные документы (RAG)

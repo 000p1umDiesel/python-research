@@ -13,6 +13,7 @@ port plan. It changes nothing in the real (OpenAI) path.
 from __future__ import annotations
 
 import json
+import re
 
 
 class MockLLMClient:
@@ -23,9 +24,23 @@ class MockLLMClient:
         self.call_count += 1
         s = system.lower()
 
-        # Query expansion -> JSON list of queries
+        # Query expansion -> JSON list of queries. Фокус и компании сегмента
+        # вплетаются в запрос, чтобы сегменты не схлопывались в один ключ кеша:
+        # иначе офлайн-прогон показывает вчетверо меньше поисковых запросов, чем есть.
         if "оптимизатор поисковых запросов" in s or "search query" in s:
-            return json.dumps({"queries": ["fintech market overview 2026"]})
+            return json.dumps({"queries": [
+                " ".join(filter(None, [
+                    "fintech overview 2026",
+                    _after(s, "фокус этого сегмента (из плана запроса):"),
+                    _after(s, "компании этого сегмента:"),
+                    _after(s, "площадки этого сегмента:"),
+                ]))[:200]
+            ]}, ensure_ascii=False)
+
+        # Планировщик запроса -> план по реально доступным сегментам и агентам:
+        # так офлайн-прогон проходит НЕ фолбэк-ветку, а нормальную.
+        if "планировщик исследовательского запроса" in s:
+            return _mock_plan(prompt)
 
         # Critic -> approve, no further search
         if "критический рецензент" in s or "critical reviewer" in s:
@@ -69,3 +84,28 @@ class MockLLMClient:
             "- Первый ключевой инсайт\n"
             "- Второй ключевой инсайт\n"
         )
+
+
+def _after(text: str, marker: str, limit: int = 80) -> str:
+    """Хвост строки после маркера (маркер ищется в нижнем регистре)."""
+    idx = text.find(marker)
+    if idx == -1:
+        return ""
+    return text[idx + len(marker):].split("\n", 1)[0].strip()[:limit]
+
+
+def _mock_plan(user_prompt: str) -> str:
+    """План из первых двух доступных сегментов и агентов, перечисленных в промпте."""
+    segments = re.findall(r"^- ([a-z_]+) — ", user_prompt, re.MULTILINE)
+    # первый блок промпта — сегменты, второй — агенты; агенты известны поимённо
+    known_agents = [k for k in ("tech", "market", "regulatory", "trends") if k in segments]
+    seg_keys = [k for k in segments if k not in known_agents][:2]
+    return json.dumps({
+        "intent": "mock: план для офлайн-прогона",
+        "segments": [{"key": k, "focus": f"что искать в сегменте {k}", "companies": []}
+                     for k in seg_keys],
+        "agents": known_agents[:2] or ["tech"],
+        "sections": [{"title": "Ключевые выводы"}, {"title": "Что это значит для нас"}],
+        "needs": {"kpi": False, "hiring_plan": False, "salary_bands": False,
+                  "repos": "oss" in seg_keys, "scenarios": False, "risks": True},
+    }, ensure_ascii=False)

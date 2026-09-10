@@ -1,0 +1,218 @@
+"""Планировщик запроса — кем анализировать корпус и какой формы ждать отчёт.
+
+Структурная копия ``core/critic.py`` и ``core/judge.py``: строгий JSON от LLM,
+``extract_json``, ленивый разбор, безопасный фолбэк. Третья реализация одного и того
+же паттерна в модуле — намеренно, ради узнаваемости.
+
+Отличие фолбэка от судьи: у судьи безопасная сторона — «считать документы
+недостаточными», здесь безопасная сторона — «вести себя как раньше». Поэтому
+нераспарсенный ответ даёт ``STATIC_PLAN`` — пустые агенты и секции (то есть
+keyword-роутинг агентов и полный продуктовый бриф), ровно как работал конвейер до
+появления плана.
+
+Отличие от основного проекта: нет поля ``segments``. Веб-поиска здесь нет, сегментов
+источников не существует, и планировать нечего — фактура всегда одна и та же, чанки
+локального корпуса. Остальные поля перенесены дословно.
+
+Каждое поле проверяется ОТДЕЛЬНО и откатывается само по себе, а не роняет весь план.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass, field
+from typing import Any, Dict, List
+
+from . import company, prompts
+from .critic import extract_json
+from .profiles import PLAN_EXAMPLES
+
+logger = logging.getLogger("core.planner")
+
+# Закрытый набор булевых флагов формы отчёта. Это единственное место, где форма
+# не зависит от фантазии модели: по этим флагам код включает или не включает блоки
+# правил и таблицы (уровень 1 принуждения).
+NEEDS_KEYS = ("kpi", "hiring_plan", "salary_bands", "repos", "scenarios", "risks")
+
+# Флаги, которые делают вопрос «продуктовым»: при любом из них в отчёт едет
+# продуктовый бриф, при всех выключенных — технический блок.
+PRODUCT_NEEDS = ("kpi", "hiring_plan", "salary_bands", "scenarios")
+
+MAX_INTENT_LEN = 120
+MAX_SECTIONS = 8
+MIN_SECTIONS = 2
+
+
+@dataclass(frozen=True)
+class QueryPlan:
+    intent: str = ""
+    agents: List[str] = field(default_factory=list)
+    sections: List[dict] = field(default_factory=list)
+    needs: Dict[str, bool] = field(default_factory=dict)
+    # план не распарсился — работаем ровно как до планировщика
+    is_fallback: bool = False
+
+    def need(self, key: str) -> bool:
+        return bool(self.needs.get(key, False))
+
+    def is_product(self) -> bool:
+        """Продуктовый ли это вопрос (нужен бриф с KPI/планом/командой/сценариями)."""
+        return any(self.need(k) for k in PRODUCT_NEEDS)
+
+    def section_titles(self) -> List[str]:
+        titles = []
+        for s in self.sections:
+            title = str(s.get("title", "") or "").strip()
+            if title:
+                titles.append(title)
+        return titles
+
+    def describe(self) -> List[str]:
+        """Человекочитаемый план для ``/verbose`` (по строке на аспект)."""
+        lines = []
+        if self.is_fallback:
+            lines.append("план не построен — работаем по-старому (keyword-роутинг "
+                         "агентов, полный продуктовый бриф)")
+        if self.intent:
+            lines.append(f"тип запроса: {self.intent}")
+        lines.append(f"агенты: {', '.join(self.agents) if self.agents else 'по ключевым словам (фолбэк)'}")
+        titles = self.section_titles()
+        lines.append(f"разделы: {'; '.join(titles) if titles else 'по умолчанию (фолбэк)'}")
+        lines.append("нужно: " + ", ".join(
+            f"{k}={'да' if self.need(k) else 'нет'}" for k in NEEDS_KEYS))
+        return lines
+
+
+# Сегодняшнее поведение целиком: агентов выбирает keyword-роутинг, секции не
+# навязываем, продуктовый бриф — весь. Используется при PLANNER_DISABLED=1,
+# при отсутствии LLM и при нераспарсенном ответе планировщика.
+STATIC_PLAN = QueryPlan(
+    intent="",
+    agents=[],
+    sections=[],
+    needs={k: True for k in NEEDS_KEYS},
+    is_fallback=True,
+)
+
+
+class PlanService:
+    """Строит план один раз на запрос (шаг 0 конвейера)."""
+
+    def __init__(self, llm_client) -> None:
+        self._llm = llm_client
+
+    def build(self, question: str, world_context: str = "") -> QueryPlan:
+        if self._llm is None:
+            return STATIC_PLAN
+        user_prompt = self._build_prompt(question, world_context)
+        system_prompt = prompts.render(
+            "planner_system.md",
+            {"Needs": ", ".join(NEEDS_KEYS), "Examples": _examples_text()},
+        )
+        response = self._llm.complete_with_system(system_prompt, user_prompt)
+        plan = parse_plan(response)
+        logger.info("план: intent=%r агенты=%s разделов=%d фолбэк=%s",
+                    plan.intent, plan.agents, len(plan.sections), plan.is_fallback)
+        return plan
+
+    @staticmethod
+    def _build_prompt(question: str, world_context: str) -> str:
+        from .agents.specializations import agent_catalog
+        return prompts.render(
+            "planner_user.tmpl",
+            {
+                "Question": question,
+                "Agents": agent_catalog(),
+                "Company": company.profile_text(),
+                "Context": world_context,
+            },
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Разбор и проверка
+# --------------------------------------------------------------------------- #
+
+def parse_plan(llm_response: str) -> QueryPlan:
+    """Разобрать ответ планировщика. Кривой JSON целиком -> STATIC_PLAN."""
+    try:
+        data = json.loads(extract_json(llm_response))
+    except json.JSONDecodeError:
+        logger.warning("не удалось разобрать план как JSON: %r", llm_response)
+        return STATIC_PLAN
+    if not isinstance(data, dict):
+        logger.warning("план — не объект: %r", llm_response)
+        return STATIC_PLAN
+    return plan_from_dict(data)
+
+
+def plan_from_dict(data: dict) -> QueryPlan:
+    """Проверить каждое поле по отдельности; негодное откатить само по себе."""
+    return QueryPlan(
+        intent=_clean_intent(data.get("intent")),
+        agents=_clean_agents(data.get("agents")),
+        sections=_clean_sections(data.get("sections")),
+        needs=_clean_needs(data.get("needs")),
+        is_fallback=False,
+    )
+
+
+def _clean_intent(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    return value.strip()[:MAX_INTENT_LEN]
+
+
+def _clean_agents(value: Any) -> List[str]:
+    from .agents.specializations import AGENT_TYPES
+    if not isinstance(value, list):
+        return []
+    out: List[str] = []
+    for item in value:
+        name = str(item or "").strip().lower()
+        if name in AGENT_TYPES and name not in out:
+            out.append(name)
+    return out
+
+
+def _clean_sections(value: Any) -> List[dict]:
+    if not isinstance(value, list):
+        return []
+    out: List[dict] = []
+    seen = set()
+    for item in value:
+        if isinstance(item, str):
+            item = {"title": item}
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title", "") or "").strip()
+        if not title or title.lower() in seen:
+            continue
+        seen.add(title.lower())
+        must = [str(m).strip() for m in (item.get("must_include") or [])
+                if str(m).strip()] if isinstance(item.get("must_include"), list) else []
+        out.append({"title": title, "must_include": must})
+        if len(out) >= MAX_SECTIONS:
+            break
+    if len(out) < MIN_SECTIONS:
+        return []
+    return out
+
+
+def _clean_needs(value: Any) -> Dict[str, bool]:
+    """Недостающий ключ берётся из статического фолбэка (то есть «включено»)."""
+    needs = dict(STATIC_PLAN.needs)
+    if not isinstance(value, dict):
+        return needs
+    for key in NEEDS_KEYS:
+        if key in value:
+            needs[key] = bool(value[key])
+    return needs
+
+
+def _examples_text() -> str:
+    """Примеры планов для промпта — компактный JSON, по одному на строку."""
+    return "\n\n".join(
+        json.dumps(example, ensure_ascii=False, indent=2) for example in PLAN_EXAMPLES
+    )

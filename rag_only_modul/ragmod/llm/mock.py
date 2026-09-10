@@ -13,6 +13,7 @@ port plan. It changes nothing in the real (OpenAI) path.
 from __future__ import annotations
 
 import json
+import re
 
 
 class MockLLMClient:
@@ -26,6 +27,11 @@ class MockLLMClient:
         # Query expansion -> JSON list of queries
         if "оптимизатор поисковых запросов" in s or "search query" in s:
             return json.dumps({"queries": ["fintech market overview 2026"]})
+
+        # Планировщик запроса -> план по реально доступным агентам: так
+        # офлайн-прогон проходит НЕ фолбэк-ветку, а нормальную.
+        if "планировщик исследовательского запроса" in s:
+            return _mock_plan(prompt)
 
         # Critic -> approve, no further search
         if "критический рецензент" in s or "critical reviewer" in s:
@@ -69,3 +75,16 @@ class MockLLMClient:
             "- Первый ключевой инсайт\n"
             "- Второй ключевой инсайт\n"
         )
+
+
+def _mock_plan(user_prompt: str) -> str:
+    """План из агентов, перечисленных в промпте (список у планировщика один)."""
+    listed = re.findall(r"^- ([a-z_]+) — ", user_prompt, re.MULTILINE)
+    agents = [k for k in ("tech", "market", "regulatory", "trends") if k in listed]
+    return json.dumps({
+        "intent": "mock: план для офлайн-прогона",
+        "agents": agents[:2] or ["tech"],
+        "sections": [{"title": "Ключевые выводы"}, {"title": "Что это значит для нас"}],
+        "needs": {"kpi": False, "hiring_plan": False, "salary_bands": False,
+                  "repos": False, "scenarios": False, "risks": True},
+    }, ensure_ascii=False)
