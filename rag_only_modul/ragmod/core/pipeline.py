@@ -31,7 +31,7 @@ from . import company, prompts
 from .agents.base import AgentRequest
 from .config import env_bool
 from .judge import JudgeResult
-from .planner import STATIC_PLAN, QueryPlan
+from .planner import STATIC_PLAN, QueryPlan, headings_match, normalize_heading
 from .models import (
     ErrNoDocuments,
     QueryRequest,
@@ -402,40 +402,30 @@ class ResearchPipeline:
 _SECTION_HEADING = re.compile(r"^##[ \t]+([^#\n].*?)[ \t]*$", re.MULTILINE)
 
 
-def _normalize_heading(title: str) -> str:
-    """Нормализация для нечёткого сравнения заголовка с разделом плана."""
-    cleaned = re.sub(r"[^0-9a-zа-яё ]+", " ", title.lower().replace("ё", "е"))
-    return " ".join(cleaned.split())
-
-
-def _headings_match(a: str, b: str) -> bool:
-    """«Метрики качества» и «Метрики качества и как их мерить» — один раздел."""
-    if not a or not b:
-        return False
-    return a == b or a in b or b in a
-
-
 def _structural_issues(answer: str, plan: QueryPlan) -> List[str]:
-    """Сверить заголовки ответа с разделами плана (уровень 3 принуждения).
+    """Сверить заголовки ответа с ожидаемыми разделами (уровень 3 принуждения).
 
     Без LLM: заголовки собираются регуляркой, сравнение нечёткое по
     нормализованному тексту. Возвращает замечания для критика.
     """
-    planned = plan.section_titles()
+    # expected_sections, а не section_titles: разделы, которые тянут за собой
+    # включённые флаги (риски, сценарии, репозитории), тоже законные — иначе код
+    # сам требует раздел блоком правил и сам же объявляет его лишним.
+    planned = plan.expected_sections()
     if not planned:
         return []
     found = [h.strip() for h in _SECTION_HEADING.findall(answer)]
-    norm_found = {h: _normalize_heading(h) for h in found}
-    norm_planned = {t: _normalize_heading(t) for t in planned}
+    norm_found = {h: normalize_heading(h) for h in found}
+    norm_planned = {t: normalize_heading(t) for t in planned}
 
     issues = []
     missing = [t for t, nt in norm_planned.items()
-               if not any(_headings_match(nt, nf) for nf in norm_found.values())]
+               if not any(headings_match(nt, nf) for nf in norm_found.values())]
     if missing:
         issues.append("в ответе нет разделов, предусмотренных планом: "
                       + "; ".join(missing) + ". Добавьте их с этими заголовками.")
     extra = [h for h, nh in norm_found.items()
-             if not any(_headings_match(nh, nt) for nt in norm_planned.values())]
+             if not any(headings_match(nh, nt) for nt in norm_planned.values())]
     if extra:
         issues.append("в ответе есть разделы сверх плана: " + "; ".join(extra)
                       + ". Уберите их или перенесите содержание в разделы плана.")

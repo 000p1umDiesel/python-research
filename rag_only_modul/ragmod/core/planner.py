@@ -21,8 +21,9 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 from . import company, prompts
 from .critic import extract_json
@@ -39,9 +40,37 @@ NEEDS_KEYS = ("kpi", "hiring_plan", "salary_bands", "repos", "scenarios", "risks
 # продуктовый бриф, при всех выключенных — технический блок.
 PRODUCT_NEEDS = ("kpi", "hiring_plan", "salary_bands", "scenarios")
 
+# Разделы, которые ТРЕБУЕТ включённый блок правил (``core/templates/brief_*.md``).
+# Уровень 2 принуждения (список разделов) обязан знать про уровень 1 (флаги), иначе
+# код воюет сам с собой: ``brief_risks.md`` просит «Допущения и риски»,
+# ``brief_sections.tmpl`` этого раздела не перечисляет, а ``_structural_issues``
+# объявляет его лишним — и критик гоняет переписывание между двумя требованиями.
+# Порядок ключей = порядок, в котором блоки идут в ``company.brief_rules``.
+# ``salary_bands`` здесь нет: он добавляет столбец в таблицу команды, а не раздел.
+NEEDS_SECTIONS: Dict[str, Tuple[str, ...]] = {
+    "kpi": ("Продуктовые гипотезы", "Метрики"),
+    "hiring_plan": ("План реализации", "Команда и численность"),
+    "scenarios": ("Сценарии реализации",),
+    "repos": ("Открытые репозитории",),
+    "risks": ("Допущения и риски",),
+}
+
 MAX_INTENT_LEN = 120
 MAX_SECTIONS = 8
 MIN_SECTIONS = 2
+
+
+def normalize_heading(title: str) -> str:
+    """Нормализация для нечёткого сравнения заголовка с разделом плана."""
+    cleaned = re.sub(r"[^0-9a-zа-яё ]+", " ", title.lower().replace("ё", "е"))
+    return " ".join(cleaned.split())
+
+
+def headings_match(a: str, b: str) -> bool:
+    """«Метрики качества» и «Метрики качества и как их мерить» — один раздел."""
+    if not a or not b:
+        return False
+    return a == b or a in b or b in a
 
 
 @dataclass(frozen=True)
@@ -68,6 +97,53 @@ class QueryPlan:
                 titles.append(title)
         return titles
 
+    def expected_sections(self) -> List[str]:
+        """Все разделы отчёта: разделы плана плюс те, что тянут за собой флаги.
+
+        Один список на два потребителя — ``company.brief_rules`` (что печатать в
+        ``brief_sections.tmpl``) и ``pipeline._structural_issues`` (что считать
+        лишним в ответе). Пока их было два, включённый флаг требовал раздела,
+        которого не было в плане, и тот же раздел объявлялся лишним.
+
+        Пусто, если план разделы не навязывает (фолбэк) — тогда структуру отчёта
+        по-прежнему определяют только блоки правил.
+        """
+        titles = self.section_titles()
+        if not titles:
+            return []
+        normalized = [normalize_heading(t) for t in titles]
+        for key, implied in NEEDS_SECTIONS.items():
+            if not self.need(key):
+                continue
+            for title in implied:
+                norm = normalize_heading(title)
+                if any(headings_match(norm, seen) for seen in normalized):
+                    continue
+                titles.append(title)
+                normalized.append(norm)
+        return titles
+
+    def conflicts(self) -> List[str]:
+        """Разделы, которые план просит вопреки собственным флагам.
+
+        Сверка точная, а не нечёткая (``headings_match``): «Метрики качества и как
+        их мерить» при ``kpi=false`` — законный технический раздел, а вот дословные
+        «Метрики» или «Команда и численность» при выключенном флаге означают, что
+        план сам себе противоречит. Молча не правим: заголовок конкретнее булева
+        флага, поэтому решает человек — мы только показываем расхождение.
+        """
+        planned = {normalize_heading(t): t for t in self.section_titles()}
+        out = []
+        for key, implied in NEEDS_SECTIONS.items():
+            if self.need(key):
+                continue
+            for title in implied:
+                original = planned.get(normalize_heading(title))
+                if original:
+                    out.append(f"раздел «{original}» просит то, что выключено "
+                               f"флагом {key}=false")
+        return out
+
     def describe(self) -> List[str]:
         """Человекочитаемый план для ``/verbose`` (по строке на аспект)."""
         lines = []
@@ -81,6 +157,10 @@ class QueryPlan:
         lines.append(f"разделы: {'; '.join(titles) if titles else 'по умолчанию (фолбэк)'}")
         lines.append("нужно: " + ", ".join(
             f"{k}={'да' if self.need(k) else 'нет'}" for k in NEEDS_KEYS))
+        added = [t for t in self.expected_sections() if t not in titles]
+        if added:
+            lines.append("разделы, добавленные флагами: " + "; ".join(added))
+        lines.extend(f"противоречие в плане: {c}" for c in self.conflicts())
         return lines
 
 
